@@ -9,9 +9,11 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -88,6 +90,18 @@ fun NoteEntity.headline(): String {
 fun formatTime(epochMs: Long): String =
     SimpleDateFormat("d MMM yyyy, h:mm a", Locale.getDefault()).format(Date(epochMs))
 
+/** Estimated reading time in whole minutes (200 words/minute, minimum 1).
+ *  Shown on library cards as "~3 min read" (v4). Checklist notes count
+ *  their item texts. */
+fun readingTimeMinutes(text: String): Int {
+    val words = text.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+    return ((words + 199) / 200).coerceAtLeast(1)
+}
+
+/** One-line reading-time label for a note's full text (text notes only;
+ *  checklist cards show tick-off progress instead). */
+fun NoteEntity.readingTimeLabel(): String = "~${readingTimeMinutes(bodyText)} min read"
+
 /**
  * The one top bar, used on every screen — same order, same sizes, same
  * spacing: back (←) far left when present, title, actions (24dp icons)
@@ -150,13 +164,17 @@ fun SmallIconButton(
 /** NoteCard — one quiet design in both themes: dark/light surface, a 4dp
  *  accent strip in the note colour, icon + headline + preview + date.
  *  No pastel fills, no big art. `selected` shows the accent ring + check
- *  used by multi-select; `onLongClick` enters selection mode. */
+ *  used by multi-select; `onLongClick` enters selection mode.
+ *  v4: the strip fills the card height (no fixed 88dp — tall cards used to
+ *  outgrow it), text notes show "~N min read" from the word count, and a
+ *  saved scroll position shows as "Reading • NN%" with a thin bar. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun NoteCard(
     note: NoteEntity,
     doneCount: Int = 0,
     totalCount: Int = 0,
+    readFraction: Float = 0f,
     selected: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit = {},
@@ -173,11 +191,11 @@ fun NoteCard(
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = SaifTokens.Surface)
     ) {
-        Row(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
             Box(
                 Modifier
                     .width(4.dp)
-                    .height(88.dp)
+                    .fillMaxHeight()
                     .background(SaifTokens.noteAccent(note.color))
             )
             Column(
@@ -245,12 +263,40 @@ fun NoteCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                // v4: saved scroll position — "Reading • NN%" + thin bar.
+                // Only for text notes, only mid-read (0 = not started,
+                // ~1 = finished, neither needs a progress row).
+                if (note.type != "checklist" && readFraction > 0.02f && readFraction < 0.99f) {
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { readFraction },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = SaifTokens.Accent,
+                        trackColor = SaifTokens.Border
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Reading • ${(readFraction * 100).toInt()}%",
+                        fontSize = 12.sp,
+                        color = SaifTokens.Accent
+                    )
+                }
                 Spacer(Modifier.height(4.dp))
-                Text(
-                    text = formatTime(note.updatedAt),
-                    fontSize = 11.sp,
-                    color = SaifTokens.TextMuted
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = formatTime(note.updatedAt),
+                        fontSize = 11.sp,
+                        color = SaifTokens.TextMuted,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (note.type != "checklist") {
+                        Text(
+                            text = note.readingTimeLabel(),
+                            fontSize = 11.sp,
+                            color = SaifTokens.TextMuted
+                        )
+                    }
+                }
             }
         }
     }

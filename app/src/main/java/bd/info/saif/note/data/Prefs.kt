@@ -4,10 +4,13 @@ import android.content.Context
 
 /**
  * SaifPrefs — the app's small settings, one SharedPreferences file.
- * Theme: "dark" (default) / "light" / "system". Reader defaults (app-wide,
- * per the reader-first rebuild — no per-note fields, so no Room migration):
- * reader font size in sp and auto-scroll speed 0 slow / 1 medium / 2 fast.
- * The floating menu bubble pref lives here too (key "menu_bubble").
+ * Theme: "system" (DEFAULT since v4 — the app always follows the device) /
+ * "dark" / "light". Reader defaults (app-wide, per the reader-first
+ * rebuild — no per-note fields, so no Room migration): reader font size in
+ * sp and auto-scroll speed 0 slow / 1 medium / 2 fast. The floating menu
+ * bubble pref lives here too (key "menu_bubble"). v4 adds: library sort
+ * order, per-note scroll position (fraction 0..1, key "scroll_<noteId>"),
+ * background dim for the floating reader, and the idle auto-dim toggle.
  */
 object SaifPrefs {
     const val PREFS_NAME = "saifnote_prefs"
@@ -15,11 +18,19 @@ object SaifPrefs {
     private const val KEY_READER_FONT_SP = "reader_font_sp"
     private const val KEY_READER_SPEED = "reader_speed"
     private const val KEY_DEFAULT_TRANSPARENCY = "default_transparency"
+    private const val KEY_SORT = "sort"
+    private const val KEY_READER_DIM = "reader_dim"
+    private const val KEY_IDLE_DIM = "idle_dim"
+    private const val KEY_SCROLL_PREFIX = "scroll_"
     const val KEY_MENU_BUBBLE = "menu_bubble"
 
     const val THEME_DARK = "dark"
     const val THEME_LIGHT = "light"
     const val THEME_SYSTEM = "system"
+
+    const val SORT_NEWEST = "newest"
+    const val SORT_OLDEST = "oldest"
+    const val SORT_TITLE = "title"
 
     const val READER_FONT_MIN_SP = 12f
     const val READER_FONT_MAX_SP = 28f
@@ -32,8 +43,9 @@ object SaifPrefs {
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    /** v4: the default is SYSTEM — the theme always follows the device. */
     fun getTheme(context: Context): String =
-        prefs(context).getString(KEY_THEME, THEME_DARK) ?: THEME_DARK
+        prefs(context).getString(KEY_THEME, THEME_SYSTEM) ?: THEME_SYSTEM
 
     fun setTheme(context: Context, theme: String) {
         prefs(context).edit().putString(KEY_THEME, theme).apply()
@@ -80,5 +92,43 @@ object SaifPrefs {
 
     fun setMenuBubbleEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_MENU_BUBBLE, enabled).apply()
+    }
+
+    /** Library sort order, persisted (v4: chosen inside one "Sort" option). */
+    fun getSort(context: Context): String =
+        prefs(context).getString(KEY_SORT, SORT_NEWEST) ?: SORT_NEWEST
+
+    fun setSort(context: Context, sort: String) {
+        prefs(context).edit().putString(KEY_SORT, sort).apply()
+    }
+
+    /** Background dim for the floating reader: a dark scrim behind the text
+     *  so it stays readable over bright apps. Off by default. */
+    fun isReaderDimEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_READER_DIM, false)
+
+    fun setReaderDimEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_READER_DIM, enabled).apply()
+    }
+
+    /** Idle auto-dim: after a few seconds with no touch the floating window
+     *  fades to lower opacity; any touch restores it. On by default. */
+    fun isIdleDimEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_IDLE_DIM, true)
+
+    fun setIdleDimEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_IDLE_DIM, enabled).apply()
+    }
+
+    /** Per-note scroll position as a fraction 0..1 of the readable text
+     *  (v4: the reader remembers where you stopped and restores it; the
+     *  library card shows "Reading • NN%" from the same number). */
+    fun getScrollFraction(context: Context, noteId: String): Float =
+        prefs(context).getFloat(KEY_SCROLL_PREFIX + noteId, 0f).coerceIn(0f, 1f)
+
+    fun setScrollFraction(context: Context, noteId: String, fraction: Float) {
+        prefs(context).edit()
+            .putFloat(KEY_SCROLL_PREFIX + noteId, fraction.coerceIn(0f, 1f))
+            .apply()
     }
 }

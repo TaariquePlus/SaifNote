@@ -1,5 +1,6 @@
 package bd.info.saif.note.data
 
+import java.util.UUID
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
@@ -62,6 +63,27 @@ class NotesRepository(private val dao: NoteDao) {
     }
 
     suspend fun deleteNote(id: String) = dao.softDeleteNote(id)
+
+    /** v4: duplicate a note (editor overflow) — new id, same text/type/
+     *  colour/icon/transparency, checklist items copied with new ids.
+     *  Takes the in-memory note so unsaved editor edits are included. */
+    suspend fun duplicateNote(note: NoteEntity, items: List<ChecklistItemEntity>): String {
+        val z = (dao.maxZOrder() ?: 0) + 1
+        val now = System.currentTimeMillis()
+        val copy = note.copy(
+            id = UUID.randomUUID().toString(),
+            zOrder = z,
+            createdAt = now,
+            updatedAt = now
+        )
+        dao.insertNote(copy)
+        items.forEach {
+            dao.insertItem(
+                it.copy(id = UUID.randomUUID().toString(), noteId = copy.id)
+            )
+        }
+        return copy.id
+    }
 
     suspend fun toggleItem(item: ChecklistItemEntity) {
         dao.updateItem(item.copy(done = !item.done, updatedAt = System.currentTimeMillis()))

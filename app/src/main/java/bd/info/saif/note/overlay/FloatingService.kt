@@ -29,6 +29,8 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.TextView
 import kotlin.math.abs
 import androidx.compose.ui.graphics.toArgb
@@ -58,12 +60,22 @@ import kotlinx.coroutines.launch
  *
  * Redesign (2026-12-04, user direction — deliberately breaks S03/S05 parity):
  * a floating window shows ONLY minimise (—) + close (×) — no drag glyph, no
- * footer buttons, no "+ Add" row. The title bar is the drag area
+ * footer buttons, no "+ Add" row. The slim header strip is the drag area
  * (press-and-hold to move, clamped to the screen — BUG-019), a desktop-style
- * corner grip resizes it, and double-tapping the title bar opens the full
+ * corner grip resizes it, and double-tapping the header strip opens the full
  * editor (the only path from a floating note to the editor). Minimising
  * leaves a slim edge pill. The always-on menu bubble is gone: it is opt-in
  * (default OFF) in Settings, "Floating menu bubble".
+ *
+ * v4 (2026-12-05): NO title in the floating window at all — only the note
+ * text. The header is a slim drag strip: empty drag area + a gear (⚙)
+ * settings icon + minimise + close, all 24dp-ish small icons. The gear
+ * opens an in-window settings panel (colour, transparency, text size,
+ * auto-scroll speed, background dim, idle-dim toggle) that collapses back
+ * on a second tap. The reader also gains a thin progress bar, per-note
+ * scroll-position memory (restored on re-float, shown as "Reading • NN%"
+ * on library cards), keep-screen-on while auto-scrolling, and idle
+ * auto-dim (fades after 6s untouched, any touch restores).
  *
  * - showNote(id): floating window over any app, edit in place, drag to move.
  * - Minimise: window becomes a slim edge pill (S04).
@@ -169,8 +181,39 @@ class FloatingService : Service() {
         var fontSp: Float = SaifPrefs.READER_FONT_DEFAULT_SP,
         var speed: Int = 1,
         var scrollRunnable: Runnable? = null,
-        var hideStripRunnable: Runnable? = null
+        var hideStripRunnable: Runnable? = null,
+        // v4: live note appearance (panel edits these, then saves to Room),
+        // the in-window settings panel + its swatches, the progress bar,
+        // the background-dim scrim, and the idle-dim machinery.
+        var noteColor: String = "yellow",
+        var noteTransparency: Float = 1.0f,
+        var settingsPanel: View? = null,
+        var panelOpen: Boolean = false,
+        var panelSwatches: MutableList<Pair<View, String>> = mutableListOf(),
+        var panelSpeedLabels: MutableList<Pair<TextView, Int>> = mutableListOf(),
+        var panelSizeLabel: TextView? = null,
+        var progressFill: View? = null,
+        var scrim: View? = null,
+        var readerDim: Boolean = false,
+        var idleDimEnabled: Boolean = true,
+        var idleDimRunnable: Runnable? = null,
+        var scrollSaveRunnable: Runnable? = null
     )
+
+    /** Root view that reports every touch (down/move) so the idle-dim
+     *  timer can reset — touches on children flow through here first. */
+    private class DimAwareFrameLayout(context: Context) : FrameLayout(context) {
+        var onUserTouch: (() -> Unit)? = null
+
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            if (event.action == MotionEvent.ACTION_DOWN ||
+                event.action == MotionEvent.ACTION_MOVE
+            ) {
+                onUserTouch?.invoke()
+            }
+            return super.dispatchTouchEvent(event)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -322,14 +365,20 @@ class FloatingService : Service() {
             TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics
         ).toInt()
 
-    private fun noteBackground(note: NoteEntity): GradientDrawable {
-        val base = SaifTokens.noteColor(note.color).toArgb()
-        val withAlpha = ColorUtils.setAlphaComponent(base, (note.transparency * 255).toInt())
+    private fun noteBackground(color: String, transparency: Float): GradientDrawable {
+        val base = SaifTokens.noteColor(color).toArgb()
+        val withAlpha = ColorUtils.setAlphaComponent(base, (transparency * 255).toInt())
         return GradientDrawable().apply {
             setColor(withAlpha)
             cornerRadius = dp(20).toFloat()
             setStroke(dp(1), SaifTokens.Border.toArgb())
         }
+    }
+
+    /** Re-apply the window background after a panel edit (colour /
+     *  transparency). Uses the window's live values, not the snapshot. */
+    private fun refreshBackground(window: FloatingWindow) {
+        window.root.background = noteBackground(window.noteColor, window.noteTransparency)
     }
 
     private fun baseParams(widthPx: Int, heightPx: Int): WindowManager.LayoutParams =
@@ -347,11 +396,11 @@ class FloatingService : Service() {
 
     private fun createWindow(note: NoteEntity): FloatingWindow {
         SaifTokens.applyTheme(SaifPrefs.isDark(this))
-        // FrameLayout root: content fills it, the resize grip floats over the
-        // bottom-right corner. Soft shadow via elevation (rounded background
-        // gives the outline); the window itself is the note colour.
-        val root = FrameLayout(this).apply {
-            background = noteBackground(note)
+        // DimAwareFrameLayout root: content fills it, the resize grip floats
+        // over the bottom-right corner. Soft shadow via elevation (rounded
+        // background gives the outline); the window itself is the note colour.
+        val root = DimAwareFrameLayout(this).apply {
+            background = noteBackground(note.color, note.transparency)
             elevation = dp(8).toFloat()
         }
         val content = LinearLayout(this).apply {
@@ -370,18 +419,48 @@ class FloatingService : Service() {
             x = cx
             y = cy
         }
-        val window = FloatingWindow(note.id, root, params)
+        val window = FloatingWindow(
+            note.id, root, params,
+            noteColor = note.color,
+            noteTransparency = note.transparency,
+            readerDim = SaifPrefs.isReaderDimEnabled(this),
+            idleDimEnabled = SaifPrefs.isIdleDimEnabled(this)
+        )
+        // Any touch anywhere in the window wakes it from idle-dim.
+        root.onUserTouch = { wakeWindow(window) }
+        // Reader defaults up front — the gear panel (built below) shows them.
+        window.fontSp = SaifPrefs.getReaderFontSp(this)
+        window.speed = SaifPrefs.getReaderSpeed(this)
 
-        // Header: ONLY the title + minimise (—) + close (×). No drag glyph,
-        // no other icons. The title text itself is the drag area.
+        // v4: thin reading-progress bar at the very top (text notes only).
+        if (note.type != "checklist") {
+            val progressTrack = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(3)
+                )
+                setBackgroundColor(SaifTokens.Border.toArgb())
+            }
+            val progressFill = View(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                setBackgroundColor(SaifTokens.Accent.toArgb())
+            }
+            progressTrack.addView(progressFill)
+            window.progressFill = progressFill
+            content.addView(progressTrack)
+        }
+
+        // v4 header: a slim drag strip with NO title — only the note text
+        // shows in the window. Empty drag area (weight 1) + gear (⚙) +
+        // minimise (—) + close (×), all small icons. The strip is the drag
+        // area; double-tapping it opens the full editor.
         val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val title = TextView(this).apply {
-            text = noteHeadline(note)
-            textSize = 14f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(SaifTokens.Text.toArgb())
-            setPadding(dp(4), dp(8), dp(4), dp(8))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        val dragArea = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(32), 1f)
+        }
+        val gear = smallButton("⚙", "Reader settings") {
+            toggleSettingsPanel(window)
         }
         val minimise = smallButton("—", "Minimise note") {
             dockWindow(window)
@@ -390,20 +469,38 @@ class FloatingService : Service() {
             scope.launch { repo.setState(note.id, "in_app") }
             removeWindow(note.id)
         }
-        header.addView(title)
+        header.addView(dragArea)
+        header.addView(gear)
         header.addView(minimise)
         header.addView(close)
         content.addView(header)
 
+        // v4: in-window settings panel (collapsed by default) — colour,
+        // transparency, text size, speed, dim toggles. The gear toggles it.
+        val panel = buildSettingsPanel(window, note)
+        window.settingsPanel = panel
+        content.addView(panel)
+
         // Body: the READER (text notes) or a checklist. No footer — the only
         // way from a floating note to the full editor is double-tapping the
-        // title bar. The reader is read-only here: editing lives in the
-        // editor, reading lives here.
+        // strip. The reader is read-only here: editing lives in the editor,
+        // reading lives here.
         if (note.type == "checklist") {
             content.addView(buildChecklistBody(window, note))
         } else {
             content.addView(buildReaderBody(window, note))
         }
+        // v4: background-dim scrim — a dark veil over the note colour,
+        // under the content, so text stays readable over bright apps.
+        val scrim = View(this).apply {
+            setBackgroundColor(AndroidColor.argb(115, 0, 0, 0))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            visibility = if (window.readerDim) View.VISIBLE else View.GONE
+        }
+        window.scrim = scrim
+        root.addView(scrim)
         root.addView(content)
         // Reader control strip on top of the content (added last = drawn last).
         window.readerStrip?.let { root.addView(it) }
@@ -462,8 +559,8 @@ class FloatingService : Service() {
         }
         root.addView(grip)
 
-        // Drag by the header (press-and-hold anywhere on the title bar);
-        // touching the header also drops keyboard focus. A quick tap that
+        // Drag by the header strip (press-and-hold anywhere on it);
+        // touching the strip also drops keyboard focus. A quick tap that
         // doesn't move is a tap, not a drag — two quick taps open the editor.
         var downX = 0f
         var downY = 0f
@@ -518,6 +615,8 @@ class FloatingService : Service() {
                 else -> false
             }
         }
+        // v4: start the idle-dim clock for the new window.
+        resetIdleTimer(window)
         return window
     }
 
@@ -529,7 +628,7 @@ class FloatingService : Service() {
         return x.coerceIn(0, maxX) to y.coerceIn(0, maxY)
     }
 
-    /** The only path from a floating note to the full editor: double-tap the title bar. */
+    /** The only path from a floating note to the full editor: double-tap the header strip. */
     private fun openFullEditor(noteId: String) {
         val intent = Intent(this, MainActivity::class.java).apply {
             action = "bd.info.saif.note.OPEN_NOTE"
@@ -639,6 +738,21 @@ class FloatingService : Service() {
         // NOTE: the strip is attached to the root by createWindow AFTER the
         // content, so it draws on top of the scrolling text.
 
+        // v4: track the scroll — the thin progress bar follows it, and the
+        // position is saved (debounced) so the note reopens where you left
+        // off. Restore the saved position once the text has laid out.
+        scroll.viewTreeObserver.addOnScrollChangedListener {
+            onReaderScrolled(window)
+        }
+        val savedFraction = SaifPrefs.getScrollFraction(this, note.id)
+        if (savedFraction > 0f) {
+            text.post {
+                val max = (text.height - scroll.height).coerceAtLeast(0)
+                scroll.scrollTo(0, (savedFraction * max).toInt())
+                updateProgress(window)
+            }
+        }
+
         // Tap toggles the strip; any touch pauses auto-scroll at once.
         var downX = 0f
         var downY = 0f
@@ -662,6 +776,41 @@ class FloatingService : Service() {
             false
         }
         return scroll
+    }
+
+    /** v4: called on every scroll change — moves the progress bar and
+     *  debounces the position save (500ms after the last scroll event). */
+    private fun onReaderScrolled(window: FloatingWindow) {
+        updateProgress(window)
+        window.scrollSaveRunnable?.let { handler.removeCallbacks(it) }
+        val save = Runnable { saveScrollFraction(window) }
+        window.scrollSaveRunnable = save
+        handler.postDelayed(save, 500)
+    }
+
+    /** v4: progress-bar fill from the current scroll fraction (0..1). */
+    private fun updateProgress(window: FloatingWindow) {
+        val scroll = window.readerScroll ?: return
+        val text = window.readerText ?: return
+        val fill = window.progressFill ?: return
+        val max = (text.height - scroll.height).coerceAtLeast(1)
+        val fraction = (scroll.scrollY.toFloat() / max).coerceIn(0f, 1f)
+        val trackWidth = (fill.parent as? View)?.width ?: 0
+        if (trackWidth > 0) {
+            fill.layoutParams = FrameLayout.LayoutParams(
+                (fraction * trackWidth).toInt(), ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            fill.requestLayout()
+        }
+    }
+
+    /** v4: persist the current scroll fraction for this note. */
+    private fun saveScrollFraction(window: FloatingWindow) {
+        val scroll = window.readerScroll ?: return
+        val text = window.readerText ?: return
+        val max = (text.height - scroll.height).coerceAtLeast(1)
+        val fraction = (scroll.scrollY.toFloat() / max).coerceIn(0f, 1f)
+        SaifPrefs.setScrollFraction(this, window.noteId, fraction)
     }
 
     private fun stripControl(text: String, description: String, onClick: () -> Unit): TextView =
@@ -698,13 +847,23 @@ class FloatingService : Service() {
     }
 
     /** Auto-scroll (teleprompter): scrolls the reader a few px every 50ms.
-     *  Stops by itself at the bottom. Speeds are app-wide reader defaults. */
+     *  Stops by itself at the bottom. Speeds are app-wide reader defaults.
+     *  v4: while playing, the screen is kept on (FLAG_KEEP_SCREEN_ON) so it
+     *  never sleeps mid-recording, and idle-dim is suspended. */
     private fun setAutoScroll(window: FloatingWindow, play: Boolean) {
         window.autoScrolling = play
         window.playPauseLabel?.text = if (play) "⏸" else "▶"
         window.playPauseLabel?.contentDescription =
             if (play) "Pause auto-scroll" else "Play auto-scroll"
         window.scrollRunnable?.let { handler.removeCallbacks(it) }
+        setWindowKeepScreenOn(window, play)
+        if (play) {
+            // Never fade while the user is watching it scroll.
+            window.idleDimRunnable?.let { handler.removeCallbacks(it) }
+            window.root.alpha = 1f
+        } else {
+            resetIdleTimer(window)
+        }
         if (!play) return
         val tick = object : Runnable {
             override fun run() {
@@ -728,6 +887,302 @@ class FloatingService : Service() {
         window.autoScrolling = false
         window.scrollRunnable?.let { handler.removeCallbacks(it) }
         window.hideStripRunnable?.let { handler.removeCallbacks(it) }
+        window.idleDimRunnable?.let { handler.removeCallbacks(it) }
+        window.scrollSaveRunnable?.let { handler.removeCallbacks(it) }
+        setWindowKeepScreenOn(window, false)
+        saveScrollFraction(window)
+    }
+
+    /** v4: FLAG_KEEP_SCREEN_ON on the window params, applied live. */
+    private fun setWindowKeepScreenOn(window: FloatingWindow, keepOn: Boolean) {
+        val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        val had = window.params.flags and flag != 0
+        if (had == keepOn) return
+        window.params.flags = if (keepOn) window.params.flags or flag
+        else window.params.flags and flag.inv()
+        try {
+            windowManager.updateViewLayout(window.root, window.params)
+        } catch (_: IllegalArgumentException) {
+            // The window is gone (docked/closed) — nothing to update.
+        }
+    }
+
+    // -- v4: idle auto-dim ---------------------------------------------------
+    // After 6s with no touch the window fades to 55% opacity; any touch
+    // restores it at once. Suspended while auto-scrolling, and off entirely
+    // when the user disables it in the gear panel.
+
+    private fun resetIdleTimer(window: FloatingWindow) {
+        window.idleDimRunnable?.let { handler.removeCallbacks(it) }
+        if (!window.idleDimEnabled || window.autoScrolling) return
+        val dim = Runnable { window.root.alpha = 0.55f }
+        window.idleDimRunnable = dim
+        handler.postDelayed(dim, 6000)
+    }
+
+    private fun wakeWindow(window: FloatingWindow) {
+        window.idleDimRunnable?.let { handler.removeCallbacks(it) }
+        if (window.root.alpha != 1f) window.root.alpha = 1f
+        resetIdleTimer(window)
+    }
+
+    // -- v4: in-window settings panel ---------------------------------------
+    // The gear (⚙) in the header strip toggles it. Everything the reader
+    // needs, in one place: note colour, transparency, text size, auto-scroll
+    // speed, background dim, idle-dim toggle. A second tap collapses it;
+    // it adds no persistent chrome — the strip stays ⚙ / — / × only.
+
+    private fun toggleSettingsPanel(window: FloatingWindow) {
+        window.panelOpen = !window.panelOpen
+        window.settingsPanel?.visibility =
+            if (window.panelOpen) View.VISIBLE else View.GONE
+        if (window.panelOpen) hideStrip(window)
+        wakeWindow(window)
+    }
+
+    private fun buildSettingsPanel(window: FloatingWindow, note: NoteEntity): View {
+        val isText = note.type != "checklist"
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        inner.addView(panelLabel("Reader settings"))
+
+        // Colour swatches.
+        val swatchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        window.panelSwatches.clear()
+        for (color in SaifTokens.NoteColors) {
+            val swatch = colourSwatch(window, color)
+            window.panelSwatches.add(swatch to color)
+            swatchRow.addView(swatch)
+        }
+        inner.addView(swatchRow)
+
+        // Transparency slider (0.10–1.00, never 0).
+        inner.addView(panelLabel("Transparency"))
+        val seek = SeekBar(this).apply {
+            max = 90
+            progress = ((window.noteTransparency - 0.10f) * 100).toInt().coerceIn(0, 90)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    window.noteTransparency = 0.10f + p / 100f
+                    refreshBackground(window)
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar?) = Unit
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    saveNoteTransparency(window)
+                }
+            })
+        }
+        inner.addView(seek)
+
+        if (isText) {
+            // Text size row.
+            val sizeRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            sizeRow.addView(panelLabel("Text size").apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            sizeRow.addView(panelTextButton("A−", "Smaller text") { adjustPanelFont(window, -2f) })
+            val sizeLabel = TextView(this).apply {
+                text = "${window.fontSp.toInt()}sp"
+                textSize = 14f
+                setTextColor(SaifTokens.Text.toArgb())
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(48), ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            window.panelSizeLabel = sizeLabel
+            sizeRow.addView(sizeLabel)
+            sizeRow.addView(panelTextButton("A+", "Larger text") { adjustPanelFont(window, 2f) })
+            inner.addView(sizeRow)
+
+            // Auto-scroll speed row.
+            val speedRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            speedRow.addView(panelLabel("Speed").apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            window.panelSpeedLabels.clear()
+            for (i in 0..2) {
+                val label = TextView(this).apply {
+                    text = SaifPrefs.READER_SPEED_LABELS[i]
+                    textSize = 14f
+                    gravity = Gravity.CENTER
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    minWidth = dp(44)
+                    minimumWidth = dp(44)
+                    contentDescription = "Auto-scroll speed ${SaifPrefs.READER_SPEED_LABELS[i]}"
+                    setOnClickListener {
+                        window.speed = i
+                        SaifPrefs.setReaderSpeed(this@FloatingService, i)
+                        window.speedLabel?.text = SaifPrefs.READER_SPEED_LABELS[i]
+                        refreshPanelSpeeds(window)
+                        wakeWindow(window)
+                    }
+                }
+                window.panelSpeedLabels.add(label to i)
+                speedRow.addView(label)
+            }
+            refreshPanelSpeeds(window)
+            inner.addView(speedRow)
+        }
+
+        // Background dim + idle-dim toggles.
+        inner.addView(panelSwitchRow("Dim background", window.readerDim) { enabled ->
+            window.readerDim = enabled
+            SaifPrefs.setReaderDimEnabled(this, enabled)
+            window.scrim?.visibility = if (enabled) View.VISIBLE else View.GONE
+            wakeWindow(window)
+        })
+        inner.addView(panelSwitchRow("Fade when idle", window.idleDimEnabled) { enabled ->
+            window.idleDimEnabled = enabled
+            SaifPrefs.setIdleDimEnabled(this, enabled)
+            if (!enabled) {
+                window.idleDimRunnable?.let { handler.removeCallbacks(it) }
+                window.root.alpha = 1f
+            } else {
+                resetIdleTimer(window)
+            }
+        })
+
+        // The panel scrolls internally if the window is too short for it.
+        return ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            isVerticalScrollBarEnabled = false
+            addView(inner)
+            visibility = View.GONE
+        }
+    }
+
+    private fun panelLabel(text: String): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = 12f
+            setTextColor(SaifTokens.TextMuted.toArgb())
+            setPadding(dp(4), dp(6), dp(4), dp(2))
+        }
+
+    private fun panelTextButton(text: String, description: String, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            this.text = text
+            contentDescription = description
+            textSize = 16f
+            setTextColor(SaifTokens.Text.toArgb())
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            minWidth = dp(44)
+            minimumWidth = dp(44)
+            minHeight = dp(36)
+            minimumHeight = dp(36)
+            setOnClickListener { onClick() }
+        }
+
+    private fun panelSwitchRow(
+        label: String,
+        checked: Boolean,
+        onChange: (Boolean) -> Unit
+    ): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val text = TextView(this).apply {
+            this.text = label
+            textSize = 14f
+            setTextColor(SaifTokens.Text.toArgb())
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val toggle = Switch(this).apply {
+            isChecked = checked
+            setOnCheckedChangeListener { _, isChecked -> onChange(isChecked) }
+        }
+        row.addView(text)
+        row.addView(toggle)
+        return row
+    }
+
+    /** One colour swatch (28dp circle) for the panel. */
+    private fun colourSwatch(window: FloatingWindow, color: String): View =
+        View(this).apply {
+            val size = dp(28)
+            layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                marginEnd = dp(10)
+            }
+            background = swatchBackground(window.noteColor == color, color)
+            contentDescription = "$color note colour"
+            setOnClickListener {
+                window.noteColor = color
+                refreshBackground(window)
+                refreshPanelSwatches(window)
+                saveNoteColour(window)
+                wakeWindow(window)
+            }
+        }
+
+    private fun swatchBackground(selected: Boolean, color: String): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(SaifTokens.noteAccent(color).toArgb())
+            setStroke(
+                dp(if (selected) 2 else 1),
+                (if (selected) SaifTokens.Text else SaifTokens.Border).toArgb()
+            )
+        }
+
+    private fun refreshPanelSwatches(window: FloatingWindow) {
+        window.panelSwatches.forEach { (view, color) ->
+            view.background = swatchBackground(window.noteColor == color, color)
+        }
+    }
+
+    private fun refreshPanelSpeeds(window: FloatingWindow) {
+        window.panelSpeedLabels.forEach { (label, i) ->
+            val selected = window.speed == i
+            label.setTextColor(
+                (if (selected) SaifTokens.Accent else SaifTokens.TextMuted).toArgb()
+            )
+            label.setTypeface(null, if (selected) android.graphics.Typeface.BOLD
+            else android.graphics.Typeface.NORMAL)
+        }
+    }
+
+    private fun adjustPanelFont(window: FloatingWindow, delta: Float) {
+        window.fontSp = (window.fontSp + delta)
+            .coerceIn(SaifPrefs.READER_FONT_MIN_SP, SaifPrefs.READER_FONT_MAX_SP)
+        SaifPrefs.setReaderFontSp(this, window.fontSp)
+        window.readerText?.textSize = window.fontSp
+        window.panelSizeLabel?.text = "${window.fontSp.toInt()}sp"
+        wakeWindow(window)
+    }
+
+    /** BUG-002 pattern: fresh read from Room, change only the colour. */
+    private fun saveNoteColour(window: FloatingWindow) {
+        scope.launch {
+            val current = repo.getNote(window.noteId) ?: return@launch
+            repo.updateNote(current.copy(color = window.noteColor))
+        }
+    }
+
+    private fun saveNoteTransparency(window: FloatingWindow) {
+        scope.launch {
+            val current = repo.getNote(window.noteId) ?: return@launch
+            repo.updateNote(current.copy(transparency = window.noteTransparency))
+        }
     }
 
     private fun buildChecklistBody(window: FloatingWindow, note: NoteEntity): View {
@@ -794,13 +1249,15 @@ class FloatingService : Service() {
             container.addView(row)
         }
         // No "+ Add" row here by design — adding checklist items is done in
-        // the full editor (double-tap the title bar). Ticking and editing
+        // the full editor (double-tap the header strip). Ticking and editing
         // existing items stay in the floating window.
     }
 
     // -- dock (S04) ----------------------------------------------------------
 
     private fun dockWindow(window: FloatingWindow) {
+        // v4: docking stops auto-scroll (and saves the scroll position).
+        stopAutoScroll(window)
         try {
             windowManager.removeView(window.root)
         } catch (_: IllegalArgumentException) {
@@ -840,6 +1297,9 @@ class FloatingService : Service() {
         window.dockView = null
         window.docked = false
         windowManager.addView(window.root, window.params)
+        // v4: the ScrollView kept its scrollY while docked; restart the
+        // idle-dim clock for the restored window.
+        resetIdleTimer(window)
         scope.launch { repo.bringToFront(window.noteId) }
     }
 

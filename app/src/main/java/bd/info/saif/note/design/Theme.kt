@@ -14,12 +14,14 @@ import androidx.compose.ui.graphics.Color
  * Cyan is a gradient highlight only, never body text.
  * Font: Android system sans (Roboto). Icons: Material Symbols (Apache 2.0).
  *
- * Dark-first rebuild (2026-12-04): DARK is the default theme. The token
+ * Dark-first rebuild (2026-12-04); v4 (2026-12-05): the DEFAULT theme is
+ * SYSTEM — the app always follows the device's dark/light mode. The token
  * fields are vars switched by [SaifTokens.applyTheme] — MainActivity calls
  * it whenever the theme changes (and FloatingService calls it when it builds
- * a window), so classic views and Compose read the same palette. Light
- * values are kept as the second palette; nothing is deleted, the user can
- * switch in Settings → Appearance.
+ * a window), so classic views and Compose read the same palette. Both
+ * palettes are fully professional (contrast re-verified in both — see
+ * replica/design/contrast-report.txt); the user can still pick Dark or
+ * Light in Settings → Appearance.
  */
 object SaifTokens {
     /** Deep neutral dark — never pure black; easy on the eyes while reading. */

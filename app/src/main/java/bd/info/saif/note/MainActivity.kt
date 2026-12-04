@@ -62,9 +62,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             val context = LocalContext.current
-            // Dark is the default theme (reader-first rebuild). The theme
-            // state lives here so Settings can change it and the whole app
-            // (Compose + classic floating views via SaifTokens) follows.
+            // v4: the default theme is SYSTEM — the app always follows the
+            // device. The theme state lives here so Settings can change it
+            // and the whole app (Compose + classic floating views via
+            // SaifTokens) follows.
             var theme by remember { mutableStateOf(SaifPrefs.getTheme(context)) }
             val dark = when (theme) {
                 SaifPrefs.THEME_LIGHT -> false
@@ -175,7 +176,8 @@ private fun SaifNav(
                 vm = vm,
                 onBack = { nav.popBackStack() },
                 onFloat = onFloat,
-                onOpenFullscreen = { nid -> nav.navigate("fullscreen/$nid") }
+                onOpenFullscreen = { nid -> nav.navigate("fullscreen/$nid") },
+                onOpenEditor = { nid -> nav.navigate("editor/$nid") }
             )
         }
         composable(
@@ -188,7 +190,8 @@ private fun SaifNav(
                 vm = vm,
                 fullscreen = true,
                 onBack = { nav.popBackStack() },
-                onFloat = {}
+                onFloat = {},
+                onOpenEditor = { nid -> nav.navigate("editor/$nid") }
             )
         }
         composable("settings") {

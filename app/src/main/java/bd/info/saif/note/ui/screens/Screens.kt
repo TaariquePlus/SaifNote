@@ -9,6 +9,8 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,6 +42,7 @@ import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Remove
@@ -69,6 +72,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -97,6 +101,26 @@ import kotlinx.coroutines.launch
 private enum class SortOrder { NEWEST, OLDEST, TITLE }
 private enum class ViewMode { LIST, GRID }
 
+/** v4: sort lives inside ONE "Sort" option (single-choice dialog); the
+ *  choice is persisted so it survives process death. */
+private fun sortFromPrefs(value: String): SortOrder = when (value) {
+    SaifPrefs.SORT_OLDEST -> SortOrder.OLDEST
+    SaifPrefs.SORT_TITLE -> SortOrder.TITLE
+    else -> SortOrder.NEWEST
+}
+
+private fun sortToPrefs(sort: SortOrder): String = when (sort) {
+    SortOrder.OLDEST -> SaifPrefs.SORT_OLDEST
+    SortOrder.TITLE -> SaifPrefs.SORT_TITLE
+    else -> SaifPrefs.SORT_NEWEST
+}
+
+private fun sortLabel(sort: SortOrder): String = when (sort) {
+    SortOrder.NEWEST -> "Newest"
+    SortOrder.OLDEST -> "Oldest"
+    SortOrder.TITLE -> "Title"
+}
+
 // ---------------------------------------------------------------------------
 // Library — saved texts. Multi-select is the standard modern pattern:
 // long-press enters selection, the top bar becomes a contextual action bar
@@ -116,8 +140,9 @@ fun NotesListScreen(
     val notes by vm.notes.collectAsState(initial = emptyList())
     var searchActive by remember { mutableStateOf(false) }
     var viewMode by remember { mutableStateOf(ViewMode.LIST) }
-    var sort by remember { mutableStateOf(SortOrder.NEWEST) }
+    var sort by remember { mutableStateOf(sortFromPrefs(SaifPrefs.getSort(context))) }
     var showOverflow by remember { mutableStateOf(false) }
+    var showSortDialog by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf(setOf<String>()) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val selectionMode = selected.isNotEmpty()
@@ -140,6 +165,12 @@ fun NotesListScreen(
             SortOrder.OLDEST -> filtered.sortedBy { it.updatedAt }
             SortOrder.TITLE -> filtered.sortedBy { it.headline().lowercase() }
         }
+    }
+
+    // v4: saved scroll position per note — the card shows "Reading • NN%".
+    // Read once per list change; the floating reader writes it as you read.
+    val readProgress = remember(notes) {
+        notes.associate { it.id to SaifPrefs.getScrollFraction(context, it.id) }
     }
 
     Scaffold(
@@ -230,32 +261,12 @@ fun NotesListScreen(
                                 expanded = showOverflow,
                                 onDismissRequest = { showOverflow = false }
                             ) {
+                                // v4: ONE "Sort" entry — the three choices live
+                                // inside a single-choice dialog, not as three
+                                // separate menu rows.
                                 DropdownMenuItem(
-                                    text = { Text("Sort: newest") },
-                                    trailingIcon = {
-                                        if (sort == SortOrder.NEWEST) {
-                                            Icon(Icons.Filled.Check, contentDescription = null)
-                                        }
-                                    },
-                                    onClick = { sort = SortOrder.NEWEST; showOverflow = false }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Sort: oldest") },
-                                    trailingIcon = {
-                                        if (sort == SortOrder.OLDEST) {
-                                            Icon(Icons.Filled.Check, contentDescription = null)
-                                        }
-                                    },
-                                    onClick = { sort = SortOrder.OLDEST; showOverflow = false }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Sort: title") },
-                                    trailingIcon = {
-                                        if (sort == SortOrder.TITLE) {
-                                            Icon(Icons.Filled.Check, contentDescription = null)
-                                        }
-                                    },
-                                    onClick = { sort = SortOrder.TITLE; showOverflow = false }
+                                    text = { Text("Sort: ${sortLabel(sort)}") },
+                                    onClick = { showOverflow = false; showSortDialog = true }
                                 )
                                 DropdownMenuItem(
                                     text = { Text("Settings") },
@@ -332,6 +343,7 @@ fun NotesListScreen(
                                 note = note,
                                 doneCount = counts.first,
                                 totalCount = counts.second,
+                                readFraction = readProgress[note.id] ?: 0f,
                                 selected = note.id in selected,
                                 onClick = {
                                     if (selectionMode) {
@@ -345,7 +357,9 @@ fun NotesListScreen(
                     }
                 } else {
                     LazyVerticalGrid(
-                        columns = GridCells.Fixed(2),
+                        // v4: adaptive columns — 2 on a phone, more on a
+                        // tablet/landscape, never cramped on a small phone.
+                        columns = GridCells.Adaptive(minSize = 160.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
@@ -356,6 +370,7 @@ fun NotesListScreen(
                                 note = note,
                                 doneCount = counts.first,
                                 totalCount = counts.second,
+                                readFraction = readProgress[note.id] ?: 0f,
                                 selected = note.id in selected,
                                 onClick = {
                                     if (selectionMode) {
@@ -389,6 +404,44 @@ fun NotesListScreen(
             }
         )
     }
+
+    // v4: one "Sort" option — a single-choice dialog with all three.
+    if (showSortDialog) {
+        AlertDialog(
+            onDismissRequest = { showSortDialog = false },
+            title = { Text("Sort by", color = SaifTokens.Text) },
+            text = {
+                Column {
+                    for (option in SortOrder.entries) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    sort = option
+                                    SaifPrefs.setSort(context, sortToPrefs(option))
+                                    showSortDialog = false
+                                }
+                                .padding(vertical = 8.dp)
+                        ) {
+                            RadioButton(
+                                selected = sort == option,
+                                onClick = {
+                                    sort = option
+                                    SaifPrefs.setSort(context, sortToPrefs(option))
+                                    showSortDialog = false
+                                }
+                            )
+                            Text(sortLabel(option), fontSize = 15.sp, color = SaifTokens.Text)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSortDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -403,7 +456,8 @@ fun NoteEditorScreen(
     fullscreen: Boolean = false,
     onBack: () -> Unit,
     onFloat: (NoteEntity) -> Unit,
-    onOpenFullscreen: (String) -> Unit = {}
+    onOpenFullscreen: (String) -> Unit = {},
+    onOpenEditor: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -475,6 +529,29 @@ fun NoteEditorScreen(
                             expanded = showOverflow,
                             onDismissRequest = { showOverflow = false }
                         ) {
+                            // v4: duplicate + share a single note.
+                            DropdownMenuItem(
+                                text = { Text("Duplicate") },
+                                onClick = {
+                                    showOverflow = false
+                                    vm.duplicateNote(currentNote(), withItems.items) { newId ->
+                                        onOpenEditor(newId)
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Share") },
+                                onClick = {
+                                    showOverflow = false
+                                    val text = currentNote().bodyText.ifBlank { title }
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_TEXT, text)
+                                        }
+                                    )
+                                }
+                            )
                             DropdownMenuItem(
                                 text = {
                                     Text(if (type == "checklist") "Switch to text" else "Make checklist")
@@ -728,22 +805,31 @@ fun SettingsScreen(
     val overlayAllowed = remember { FloatingService.canDrawOverlays(context) }
     val alarmAllowed = remember { ReminderScheduler(context).canScheduleExactAlarms() }
 
+    val uriHandler = LocalUriHandler.current
     Scaffold(
         topBar = { AppTopBar(title = "Settings", onBack = onBack) }
     ) { padding ->
         Column(
             Modifier
                 .fillMaxSize()
+                .verticalScroll(rememberScrollState())
                 .padding(padding)
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Text("Appearance", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.TextMuted)
+            Text(
+                "System default follows your phone's dark/light mode.",
+                fontSize = 12.sp,
+                color = SaifTokens.TextMuted
+            )
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                // v4: System first — it is the default (the app always
+                // follows the device unless the user picks otherwise).
                 for ((value, label) in listOf(
+                    SaifPrefs.THEME_SYSTEM to "System default",
                     SaifPrefs.THEME_DARK to "Dark",
-                    SaifPrefs.THEME_LIGHT to "Light",
-                    SaifPrefs.THEME_SYSTEM to "System default"
+                    SaifPrefs.THEME_LIGHT to "Light"
                 )) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -829,7 +915,7 @@ fun SettingsScreen(
                 }
             }
             Text(
-                "Tip: in the floating reader, tap the text to show the controls — play, speed, text size. Touching the text pauses auto-scroll.",
+                "Tip: in the floating reader, tap the text to show the controls — play, speed, text size. The gear in the window's top strip opens all reader settings — colour, transparency, dim. Touching the text pauses auto-scroll.",
                 fontSize = 12.sp,
                 color = SaifTokens.TextMuted
             )
@@ -905,6 +991,25 @@ fun SettingsScreen(
                     modifier = Modifier.size(24.dp)
                 )
             }
+            // v4: developer website — tapping opens saif.info.bd in the browser.
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { uriHandler.openUri("https://saif.info.bd") }
+                    .padding(vertical = 8.dp)
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Developer website", fontSize = 15.sp, color = SaifTokens.Text)
+                    Text("saif.info.bd", fontSize = 13.sp, color = SaifTokens.Accent)
+                }
+                Icon(
+                    Icons.Filled.OpenInNew,
+                    contentDescription = "Open saif.info.bd",
+                    tint = SaifTokens.TextMuted,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
             Text(
                 text = "SaifNote 1.0.0 • bd.info.saif.note",
                 fontSize = 12.sp,
@@ -943,6 +1048,7 @@ fun SplashScreen() {
 // ---------------------------------------------------------------------------
 @Composable
 fun AboutScreen(onBack: () -> Unit) {
+    val uriHandler = LocalUriHandler.current
     Scaffold(
         topBar = { AppTopBar(title = "About SaifNote", onBack = onBack) }
     ) { padding ->
@@ -988,10 +1094,33 @@ fun AboutScreen(onBack: () -> Unit) {
             }
             item {
                 Text(
-                    "Saif Al-Islam — Full-Stack Software Engineer & Digital Solutions Developer, Bangladesh. Focus: Web • Software • APIs • Automation. Communication: English • বাংলা. Website: saif.info.bd",
+                    "Saif Al-Islam — Full-Stack Software Engineer & Digital Solutions Developer, Bangladesh. Focus: Web • Software • APIs • Automation. Communication: English • বাংলা.",
                     fontSize = 13.sp,
                     color = SaifTokens.TextMuted
                 )
+            }
+            item {
+                // v4: developer website — tapping opens saif.info.bd.
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clickable { uriHandler.openUri("https://saif.info.bd") }
+                        .padding(vertical = 4.dp)
+                ) {
+                    Text(
+                        "saif.info.bd",
+                        fontSize = 15.sp,
+                        color = SaifTokens.Accent,
+                        textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Icon(
+                        Icons.Filled.OpenInNew,
+                        contentDescription = "Open saif.info.bd",
+                        tint = SaifTokens.Accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
             item {
                 Text(

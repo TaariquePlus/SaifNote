@@ -49,6 +49,17 @@ class NotesViewModel(private val repo: NotesRepository) : ViewModel() {
         viewModelScope.launch { repo.deleteNote(id) }
     }
 
+    /** v4: duplicate a note from the editor overflow; opens the copy. */
+    fun duplicateNote(
+        note: NoteEntity,
+        items: List<bd.info.saif.note.data.ChecklistItemEntity>,
+        onCreated: (String) -> Unit
+    ) {
+        viewModelScope.launch {
+            onCreated(repo.duplicateNote(note, items))
+        }
+    }
+
     /** Multi-select delete from the library. */
     fun deleteNotes(ids: Set<String>) {
         viewModelScope.launch {

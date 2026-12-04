@@ -130,6 +130,10 @@ interface NoteDao {
     @Query("SELECT * FROM checklist_items WHERE noteId = :noteId ORDER BY sortOrder ASC")
     fun observeItems(noteId: String): Flow<List<ChecklistItemEntity>>
 
+    /** v4: one-shot item list for duplicating a note. */
+    @Query("SELECT * FROM checklist_items WHERE noteId = :noteId ORDER BY sortOrder ASC")
+    suspend fun getItems(noteId: String): List<ChecklistItemEntity>
+
     @Query("SELECT * FROM reminders WHERE noteId = :noteId AND status = 'pending' ORDER BY scheduledAt ASC LIMIT 1")
     suspend fun getPendingReminder(noteId: String): ReminderEntity?
 
