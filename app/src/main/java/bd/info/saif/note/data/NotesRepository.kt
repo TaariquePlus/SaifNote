@@ -1,0 +1,98 @@
+package bd.info.saif.note.data
+
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+
+/**
+ * NotesRepository — the only way screens and the overlay touch Room.
+ * Signatures match replica/architecture.md. Screens never touch the DAO.
+ * Sync is a no-op stub with the same signatures (SyncStub.kt); swapping in
+ * the real Phase 3 Supabase sync changes no screen code.
+ */
+class NotesRepository(private val dao: NoteDao) {
+
+    fun observeNotes(): Flow<List<NoteEntity>> = dao.observeNotes()
+
+    fun searchNotes(query: String): Flow<List<NoteEntity>> =
+        if (query.isBlank()) observeNotes() else dao.searchNotes(query)
+
+    suspend fun getNote(id: String): NoteEntity? = dao.getNote(id)
+
+    fun observeItems(noteId: String): Flow<List<ChecklistItemEntity>> = dao.observeItems(noteId)
+
+    fun observeNoteWithItems(noteId: String): Flow<NoteWithItems> = combine(
+        dao.observeNotes(), dao.observeItems(noteId)
+    ) { notes, items ->
+        val note = notes.firstOrNull { it.id == noteId }
+            ?: NoteEntity(id = noteId)
+        NoteWithItems(note, items, dao.getPendingReminder(noteId))
+    }
+
+    suspend fun createNote(
+        body: String = "",
+        type: String = "text",
+        color: String = "yellow",
+        icon: String = "note"
+    ): String {
+        val z = (dao.maxZOrder() ?: 0) + 1
+        val note = NoteEntity(bodyText = body, type = type, color = color, icon = icon, zOrder = z)
+        dao.insertNote(note)
+        return note.id
+    }
+
+    suspend fun updateNote(note: NoteEntity) {
+        dao.updateNote(note.copy(updatedAt = System.currentTimeMillis()))
+    }
+
+    suspend fun setState(id: String, state: String) {
+        val note = dao.getNote(id) ?: return
+        updateNote(note.copy(state = state))
+    }
+
+    /** Move a note to the front; docked notes keep their order (recon v3.56). */
+    suspend fun bringToFront(id: String) {
+        val note = dao.getNote(id) ?: return
+        val z = (dao.maxZOrder() ?: 0) + 1
+        updateNote(note.copy(zOrder = z, state = "floating"))
+    }
+
+    suspend fun deleteNote(id: String) = dao.softDeleteNote(id)
+
+    suspend fun toggleItem(item: ChecklistItemEntity) {
+        dao.updateItem(item.copy(done = !item.done, updatedAt = System.currentTimeMillis()))
+    }
+
+    suspend fun addChecklistItem(noteId: String, text: String) {
+        // Order is the count of existing items; Room enforces (noteId, sortOrder) unique.
+        val order = dao.getItemCount(noteId)
+        dao.insertItem(ChecklistItemEntity(noteId = noteId, text = text, sortOrder = order))
+    }
+
+    suspend fun updateItemText(item: ChecklistItemEntity, text: String) {
+        dao.updateItem(item.copy(text = text, updatedAt = System.currentTimeMillis()))
+    }
+
+    suspend fun deleteItem(item: ChecklistItemEntity) = dao.deleteItem(item)
+
+    suspend fun setReminder(noteId: String, atEpochMs: Long): String {
+        dao.getPendingReminder(noteId)?.let {
+            dao.updateReminder(it.copy(status = "cancelled"))
+        }
+        val reminder = ReminderEntity(noteId = noteId, scheduledAt = atEpochMs)
+        dao.insertReminder(reminder)
+        return reminder.id
+    }
+
+    suspend fun cancelReminder(noteId: String) {
+        dao.getPendingReminder(noteId)?.let {
+            dao.updateReminder(it.copy(status = "cancelled"))
+        }
+    }
+
+    suspend fun getVisibleNotes(): List<NoteEntity> = dao.getVisibleNotes()
+
+    suspend fun purgeDeletedOlderThan(days: Int = 30) {
+        val before = System.currentTimeMillis() - days * 24L * 60 * 60 * 1000
+        dao.purgeDeleted(before)
+    }
+}

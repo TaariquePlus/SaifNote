@@ -1,0 +1,186 @@
+package bd.info.saif.note
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.viewModels
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import bd.info.saif.note.ui.screens.SplashScreen
+import kotlinx.coroutines.delay
+import androidx.navigation.NavHostController
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import bd.info.saif.note.design.SaifNoteTheme
+import bd.info.saif.note.overlay.FloatingService
+import bd.info.saif.note.ui.NotesViewModel
+import bd.info.saif.note.ui.screens.AboutScreen
+import bd.info.saif.note.ui.screens.NoteEditorScreen
+import bd.info.saif.note.ui.screens.NotesListScreen
+import bd.info.saif.note.ui.screens.SettingsScreen
+import bd.info.saif.note.widget.SaifNoteWidget
+
+/**
+ * MainActivity — app shell (Step 1): navigation for S01/S02/S06/S10 + About,
+ * tokens wired in via SaifNoteTheme. The overlay (S03/S04/S05) lives in
+ * FloatingService; the widget (S09) is SaifNoteWidget.
+ *
+ * Intents: OPEN_NOTE (extra "note_id", from widget/reminder/overlay),
+ * NEW_NOTE (from widget / floating menu).
+ */
+class MainActivity : ComponentActivity() {
+
+    private val app get() = application as SaifNoteApp
+
+    private val viewModel: NotesViewModel by viewModels {
+        object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                NotesViewModel(app.repository) as T
+        }
+    }
+
+    private var navController: NavHostController? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            SaifNoteTheme {
+                val nav = rememberNavController()
+                navController = nav
+                // Brand splash (900 ms) — logo mark + S swoosh, then the list.
+                var showSplash by remember { mutableStateOf(true) }
+                LaunchedEffect(Unit) { delay(900); showSplash = false }
+                if (showSplash) SplashScreen() else SaifNav(nav, viewModel, ::floatNote)
+            }
+        }
+        handleIntent(intent)
+        restoreFloatingNotesIfAllowed()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Widgets refresh instantly after any note change (recon v3.56).
+        SaifNoteWidget.refreshAll(this)
+        // BUG-001: also restore here — if the service died while the app
+        // was backgrounded, onCreate does not run again on return.
+        restoreFloatingNotesIfAllowed()
+    }
+
+    /**
+     * BUG-001: re-create floating windows the service lost (process death /
+     * reboot). Skipped when the user has hidden all notes (ViewModel flag)
+     * or the overlay permission is off. The service itself re-checks both
+     * and skips notes that already have a window, so this is idempotent.
+     * Deliberately not in SaifNoteApp.onCreate: the app process can also
+     * start in the background (widget / reminder), where popping overlay
+     * windows up unprompted would be wrong.
+     */
+    private fun restoreFloatingNotesIfAllowed() {
+        if (viewModel.hiddenAll.value) return
+        if (!FloatingService.canDrawOverlays(this)) return
+        FloatingService.restoreFloatingNotes(this)
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        when (intent?.action) {
+            "bd.info.saif.note.OPEN_NOTE" -> {
+                intent.getStringExtra("note_id")?.let { id ->
+                    navController?.navigate("editor/$id") {
+                        launchSingleTop = true
+                    }
+                }
+            }
+            "bd.info.saif.note.NEW_NOTE" -> {
+                viewModel.createNote { id ->
+                    navController?.navigate("editor/$id")
+                }
+            }
+        }
+    }
+
+    /** Float a note (S03): needs the overlay permission first (F01 edge). */
+    private fun floatNote(note: bd.info.saif.note.data.NoteEntity) {
+        if (!FloatingService.canDrawOverlays(this)) {
+            startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+            )
+            return
+        }
+        viewModel.setState(note.id, "floating")
+        FloatingService.showNote(this, note.id)
+    }
+}
+
+@Composable
+private fun SaifNav(
+    nav: NavHostController,
+    vm: NotesViewModel,
+    onFloat: (bd.info.saif.note.data.NoteEntity) -> Unit
+) {
+    NavHost(navController = nav, startDestination = "list") {
+        composable("list") {
+            NotesListScreen(
+                vm = vm,
+                onOpenEditor = { id -> nav.navigate("editor/$id") },
+                onOpenSettings = { nav.navigate("settings") },
+                onOpenAbout = { nav.navigate("about") }
+            )
+        }
+        composable(
+            route = "editor/{noteId}",
+            arguments = listOf(navArgument("noteId") { type = NavType.StringType })
+        ) { backStack ->
+            val id = backStack.arguments?.getString("noteId") ?: return@composable
+            NoteEditorScreen(
+                noteId = id,
+                vm = vm,
+                onBack = { nav.popBackStack() },
+                onFloat = onFloat,
+                onOpenFullscreen = { nid -> nav.navigate("fullscreen/$nid") }
+            )
+        }
+        composable(
+            route = "fullscreen/{noteId}",
+            arguments = listOf(navArgument("noteId") { type = NavType.StringType })
+        ) { backStack ->
+            val id = backStack.arguments?.getString("noteId") ?: return@composable
+            NoteEditorScreen(
+                noteId = id,
+                vm = vm,
+                fullscreen = true,
+                onBack = { nav.popBackStack() },
+                onFloat = {}
+            )
+        }
+        composable("settings") {
+            SettingsScreen(
+                vm = vm,
+                onOpenAbout = { nav.navigate("about") },
+                onBack = { nav.popBackStack() }
+            )
+        }
+        composable("about") {
+            AboutScreen(onBack = { nav.popBackStack() })
+        }
+    }
+}
