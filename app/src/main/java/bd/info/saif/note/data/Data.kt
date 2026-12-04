@@ -28,7 +28,7 @@ import kotlinx.coroutines.flow.Flow
 
 @Entity(
     tableName = "notes",
-    indices = [Index("updated_at"), Index("state")]
+    indices = [Index("updatedAt"), Index("state")]
 )
 data class NoteEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
