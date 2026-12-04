@@ -7,14 +7,18 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import bd.info.saif.note.data.SaifPrefs
+import bd.info.saif.note.design.SaifTokens
 import bd.info.saif.note.ui.screens.SplashScreen
 import kotlinx.coroutines.delay
 import androidx.navigation.NavHostController
@@ -57,13 +61,27 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            SaifNoteTheme {
+            val context = LocalContext.current
+            // Dark is the default theme (reader-first rebuild). The theme
+            // state lives here so Settings can change it and the whole app
+            // (Compose + classic floating views via SaifTokens) follows.
+            var theme by remember { mutableStateOf(SaifPrefs.getTheme(context)) }
+            val dark = when (theme) {
+                SaifPrefs.THEME_LIGHT -> false
+                SaifPrefs.THEME_SYSTEM -> isSystemInDarkTheme()
+                else -> true
+            }
+            SaifTokens.applyTheme(dark)
+            SaifNoteTheme(darkTheme = dark) {
                 val nav = rememberNavController()
                 navController = nav
-                // Brand splash (900 ms) — logo mark + S swoosh, then the list.
+                // Minimal brand splash (600 ms) — small logo only, then the list.
                 var showSplash by remember { mutableStateOf(true) }
-                LaunchedEffect(Unit) { delay(900); showSplash = false }
-                if (showSplash) SplashScreen() else SaifNav(nav, viewModel, ::floatNote)
+                LaunchedEffect(Unit) { delay(600); showSplash = false }
+                if (showSplash) SplashScreen() else SaifNav(
+                    nav, viewModel, ::floatNote,
+                    onThemeChange = { theme = it }
+                )
             }
         }
         handleIntent(intent)
@@ -135,7 +153,8 @@ class MainActivity : ComponentActivity() {
 private fun SaifNav(
     nav: NavHostController,
     vm: NotesViewModel,
-    onFloat: (bd.info.saif.note.data.NoteEntity) -> Unit
+    onFloat: (bd.info.saif.note.data.NoteEntity) -> Unit,
+    onThemeChange: (String) -> Unit = {}
 ) {
     NavHost(navController = nav, startDestination = "list") {
         composable("list") {
@@ -176,7 +195,8 @@ private fun SaifNav(
             SettingsScreen(
                 vm = vm,
                 onOpenAbout = { nav.navigate("about") },
-                onBack = { nav.popBackStack() }
+                onBack = { nav.popBackStack() },
+                onThemeChange = onThemeChange
             )
         }
         composable("about") {

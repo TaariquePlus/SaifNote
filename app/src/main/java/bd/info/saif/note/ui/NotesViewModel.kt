@@ -49,6 +49,13 @@ class NotesViewModel(private val repo: NotesRepository) : ViewModel() {
         viewModelScope.launch { repo.deleteNote(id) }
     }
 
+    /** Multi-select delete from the library. */
+    fun deleteNotes(ids: Set<String>) {
+        viewModelScope.launch {
+            ids.forEach { repo.deleteNote(it) }
+        }
+    }
+
     fun setState(id: String, state: String) {
         viewModelScope.launch { repo.setState(id, state) }
     }

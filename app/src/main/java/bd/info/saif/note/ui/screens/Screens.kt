@@ -5,16 +5,12 @@ import android.app.TimePickerDialog
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
-import androidx.compose.foundation.Image
+import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.ui.res.painterResource
-import bd.info.saif.note.R
-import bd.info.saif.note.design.SwooshGraphic
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -22,29 +18,44 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.AlarmAdd
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -53,36 +64,42 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import bd.info.saif.note.data.ChecklistItemEntity
 import bd.info.saif.note.data.NoteEntity
+import bd.info.saif.note.data.SaifPrefs
+import bd.info.saif.note.design.AppTopBar
 import bd.info.saif.note.design.ChecklistRow
 import bd.info.saif.note.design.ColourPicker
 import bd.info.saif.note.design.EmptyState
 import bd.info.saif.note.design.IconPicker
 import bd.info.saif.note.design.NoteCard
-import bd.info.saif.note.design.SaifButton
-import bd.info.saif.note.design.SaifDangerButton
-import bd.info.saif.note.design.SaifSecondaryButton
 import bd.info.saif.note.design.SaifTokens
+import bd.info.saif.note.design.SmallIconButton
 import bd.info.saif.note.design.TransparencySlider
 import bd.info.saif.note.design.formatTime
+import bd.info.saif.note.design.headline
 import bd.info.saif.note.overlay.FloatingService
 import bd.info.saif.note.reminders.ReminderScheduler
 import bd.info.saif.note.ui.NotesViewModel
 import java.util.Calendar
 import kotlinx.coroutines.launch
 
+private enum class SortOrder { NEWEST, OLDEST, TITLE }
+private enum class ViewMode { LIST, GRID }
+
 // ---------------------------------------------------------------------------
-// S01 — Notes list
+// Library — saved texts. Multi-select is the standard modern pattern:
+// long-press enters selection, the top bar becomes a contextual action bar
+// (count + copy / share / select-all / delete), tap toggles, × cancels.
 // ---------------------------------------------------------------------------
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -93,35 +110,165 @@ fun NotesListScreen(
     onOpenAbout: () -> Unit
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
     val query by vm.searchQuery.collectAsState()
     val notes by vm.notes.collectAsState(initial = emptyList())
-    val shown = remember(notes, query) {
-        if (query.isBlank()) notes
+    var searchActive by remember { mutableStateOf(false) }
+    var viewMode by remember { mutableStateOf(ViewMode.LIST) }
+    var sort by remember { mutableStateOf(SortOrder.NEWEST) }
+    var showOverflow by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf(setOf<String>()) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    val selectionMode = selected.isNotEmpty()
+    val overlayAllowed = remember { FloatingService.canDrawOverlays(context) }
+
+    // Prune selection when the underlying list changes (e.g. after delete).
+    LaunchedEffect(notes) {
+        val ids = notes.map { it.id }.toSet()
+        if (selected.any { it !in ids }) selected = selected.intersect(ids)
+    }
+
+    val shown = remember(notes, query, sort) {
+        val filtered = if (query.isBlank()) notes
         else notes.filter {
             it.title.contains(query, ignoreCase = true) ||
                 it.bodyText.contains(query, ignoreCase = true)
         }
+        when (sort) {
+            SortOrder.NEWEST -> filtered.sortedByDescending { it.updatedAt }
+            SortOrder.OLDEST -> filtered.sortedBy { it.updatedAt }
+            SortOrder.TITLE -> filtered.sortedBy { it.headline().lowercase() }
+        }
     }
-    val overlayAllowed = remember { FloatingService.canDrawOverlays(context) }
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text("SaifNote", fontWeight = FontWeight.Bold, color = SaifTokens.Text) },
-                actions = {
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(Icons.Filled.MoreVert, contentDescription = "Settings")
+            if (selectionMode) {
+                AppTopBar(
+                    title = "${selected.size} selected",
+                    onBack = { selected = emptySet() },
+                    actions = {
+                        SmallIconButton(
+                            icon = Icons.Filled.ContentCopy,
+                            description = "Copy selected",
+                            onClick = {
+                                val text = notes
+                                    .filter { it.id in selected }
+                                    .joinToString("\n\n") {
+                                        it.bodyText.ifBlank { it.headline() }
+                                    }
+                                clipboard.setText(AnnotatedString(text))
+                                Toast.makeText(
+                                    context,
+                                    "Copied ${selected.size} text(s)",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                selected = emptySet()
+                            }
+                        )
+                        SmallIconButton(
+                            icon = Icons.Filled.Share,
+                            description = "Share selected",
+                            onClick = {
+                                val text = notes
+                                    .filter { it.id in selected }
+                                    .joinToString("\n\n") {
+                                        it.bodyText.ifBlank { it.headline() }
+                                    }
+                                context.startActivity(
+                                    Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, text)
+                                    }
+                                )
+                            }
+                        )
+                        SmallIconButton(
+                            icon = Icons.Filled.SelectAll,
+                            description = "Select all",
+                            onClick = { selected = shown.map { it.id }.toSet() }
+                        )
+                        SmallIconButton(
+                            icon = Icons.Filled.Delete,
+                            description = "Delete selected",
+                            onClick = { showDeleteConfirm = true },
+                            tint = SaifTokens.Danger
+                        )
                     }
-                }
-            )
-        },
-        floatingActionButton = {
-            FloatingActionButton(
-                onClick = { vm.createNote(onOpenEditor) },
-                containerColor = SaifTokens.Accent,
-                contentColor = SaifTokens.OnAccent
-            ) { Icon(Icons.Filled.Add, contentDescription = "New note") }
+                )
+            } else {
+                AppTopBar(
+                    title = "SaifNote",
+                    actions = {
+                        SmallIconButton(
+                            icon = Icons.Filled.Add,
+                            description = "New text",
+                            onClick = { vm.createNote(onOpenEditor) }
+                        )
+                        SmallIconButton(
+                            icon = Icons.Filled.Search,
+                            description = "Search",
+                            onClick = { searchActive = !searchActive }
+                        )
+                        SmallIconButton(
+                            icon = if (viewMode == ViewMode.LIST) Icons.Filled.GridView
+                            else Icons.Filled.List,
+                            description = if (viewMode == ViewMode.LIST) "Grid view" else "List view",
+                            onClick = {
+                                viewMode = if (viewMode == ViewMode.LIST) ViewMode.GRID
+                                else ViewMode.LIST
+                            }
+                        )
+                        Box {
+                            SmallIconButton(
+                                icon = Icons.Filled.MoreVert,
+                                description = "More options",
+                                onClick = { showOverflow = true }
+                            )
+                            DropdownMenu(
+                                expanded = showOverflow,
+                                onDismissRequest = { showOverflow = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Sort: newest") },
+                                    trailingIcon = {
+                                        if (sort == SortOrder.NEWEST) {
+                                            Icon(Icons.Filled.Check, contentDescription = null)
+                                        }
+                                    },
+                                    onClick = { sort = SortOrder.NEWEST; showOverflow = false }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Sort: oldest") },
+                                    trailingIcon = {
+                                        if (sort == SortOrder.OLDEST) {
+                                            Icon(Icons.Filled.Check, contentDescription = null)
+                                        }
+                                    },
+                                    onClick = { sort = SortOrder.OLDEST; showOverflow = false }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Sort: title") },
+                                    trailingIcon = {
+                                        if (sort == SortOrder.TITLE) {
+                                            Icon(Icons.Filled.Check, contentDescription = null)
+                                        }
+                                    },
+                                    onClick = { sort = SortOrder.TITLE; showOverflow = false }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Settings") },
+                                    onClick = { showOverflow = false; onOpenSettings() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("About") },
+                                    onClick = { showOverflow = false; onOpenAbout() }
+                                )
+                            }
+                        }
+                    }
+                )
+            }
         }
     ) { padding ->
         Column(
@@ -130,83 +277,123 @@ fun NotesListScreen(
                 .padding(padding)
                 .padding(horizontal = 16.dp)
         ) {
-            // No-permission state (recon F01 edge): overlay not granted yet.
             if (!overlayAllowed) {
-                NoOverlayBanner(onGrant = {
-                    context.startActivity(
-                        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
-                            data = Uri.parse("package:${context.packageName}")
-                        }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(top = 4.dp)
+                ) {
+                    Text(
+                        text = "Floating reader needs the overlay permission.",
+                        fontSize = 13.sp,
+                        color = SaifTokens.TextMuted,
+                        modifier = Modifier.weight(1f)
                     )
-                })
-                Spacer(Modifier.height(12.dp))
-            }
-            OutlinedTextField(
-                value = query,
-                onValueChange = vm::setSearch,
-                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                placeholder = { Text("Search notes") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Spacer(Modifier.height(12.dp))
-            if (shown.isEmpty()) {
-                EmptyState(
-                    title = if (query.isBlank()) "No notes yet" else "No matches",
-                    body = if (query.isBlank()) "No notes yet — write your first one."
-                    else "Try a different search."
-                )
-            } else {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    items(shown, key = { it.id }) { note ->
-                        // BUG-005: pass the live checklist counts so the
-                        // progress bar on the card actually renders.
-                        val counts by vm.itemCounts(note.id)
-                            .collectAsState(initial = 0 to 0)
-                        NoteCard(
-                            note = note,
-                            doneCount = counts.first,
-                            totalCount = counts.second,
-                            onClick = { onOpenEditor(note.id) }
+                    TextButton(onClick = {
+                        context.startActivity(
+                            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+                                data = Uri.parse("package:${context.packageName}")
+                            }
                         )
-                    }
-                    item { Spacer(Modifier.height(72.dp)) }
+                    }) { Text("Allow", fontSize = 13.sp, color = SaifTokens.Accent) }
                 }
             }
-            // About is reached from Settings; keep the list clean.
-            Spacer(Modifier.height(4.dp))
-            TextButton(onClick = onOpenAbout) {
-                Text("About SaifNote", color = SaifTokens.TextMuted, fontSize = 12.sp)
+            if (searchActive) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = vm::setSearch,
+                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                    trailingIcon = {
+                        SmallIconButton(
+                            icon = Icons.Filled.Clear,
+                            description = "Clear search",
+                            onClick = { vm.setSearch(""); searchActive = false }
+                        )
+                    },
+                    placeholder = { Text("Search texts") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+            }
+            Box(Modifier.weight(1f)) {
+                if (shown.isEmpty()) {
+                    EmptyState(
+                        title = if (query.isBlank()) "No texts yet" else "No matches",
+                        body = if (query.isBlank()) "Tap + to add text to read later."
+                        else "Try a different search."
+                    )
+                } else if (viewMode == ViewMode.LIST) {
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(shown, key = { it.id }) { note ->
+                            val counts by vm.itemCounts(note.id)
+                                .collectAsState(initial = 0 to 0)
+                            NoteCard(
+                                note = note,
+                                doneCount = counts.first,
+                                totalCount = counts.second,
+                                selected = note.id in selected,
+                                onClick = {
+                                    if (selectionMode) {
+                                        selected = if (note.id in selected) selected - note.id
+                                        else selected + note.id
+                                    } else onOpenEditor(note.id)
+                                },
+                                onLongClick = { selected = selected + note.id }
+                            )
+                        }
+                    }
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(2),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(shown, key = { it.id }) { note ->
+                            val counts by vm.itemCounts(note.id)
+                                .collectAsState(initial = 0 to 0)
+                            NoteCard(
+                                note = note,
+                                doneCount = counts.first,
+                                totalCount = counts.second,
+                                selected = note.id in selected,
+                                onClick = {
+                                    if (selectionMode) {
+                                        selected = if (note.id in selected) selected - note.id
+                                        else selected + note.id
+                                    } else onOpenEditor(note.id)
+                                },
+                                onLongClick = { selected = selected + note.id }
+                            )
+                        }
+                    }
+                }
             }
         }
     }
-}
 
-@Composable
-private fun NoOverlayBanner(onGrant: () -> Unit) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .padding(top = 8.dp)
-    ) {
-        Text(
-            text = "Floating notes need one permission",
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = SaifTokens.Text
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text("Delete ${selected.size} text(s)?", color = SaifTokens.Text) },
+            text = { Text("This can't be undone.", color = SaifTokens.TextMuted) },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.deleteNotes(selected)
+                    selected = emptySet()
+                    showDeleteConfirm = false
+                }) { Text("Delete", color = SaifTokens.Danger) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") }
+            }
         )
-        Text(
-            text = "SaifNote needs permission to float over other apps to work. Turn it on in Settings.",
-            fontSize = 14.sp,
-            color = SaifTokens.TextMuted
-        )
-        Spacer(Modifier.height(8.dp))
-        SaifButton(text = "Turn on overlay permission", onClick = onGrant)
     }
 }
 
 // ---------------------------------------------------------------------------
-// S02 (+ S06 full-screen) — Note editor
+// Editor — one consistent top bar: back ← far left, title, then small icons
+// far right (float, delete, ⋮). Everything else lives in the slim icon bar
+// at the bottom or in the overflow — no big buttons anywhere.
 // ---------------------------------------------------------------------------
 @Composable
 fun NoteEditorScreen(
@@ -230,15 +417,14 @@ fun NoteEditorScreen(
     var transparency by remember(noteId) { mutableStateOf(note.transparency) }
     var showDelete by remember { mutableStateOf(false) }
     var showPickers by remember { mutableStateOf(false) }
+    var showOverflow by remember { mutableStateOf(false) }
     var newItemText by remember { mutableStateOf("") }
 
-    // Keep local state in sync when the note first loads from Room.
     LaunchedEffect(note.bodyText, note.type, note.color, note.icon, note.transparency) {
         if (body.isEmpty() && note.bodyText.isNotEmpty()) body = note.bodyText
         type = note.type; color = note.color; icon = note.icon; transparency = note.transparency
     }
-    // Autosave, debounced 500ms — no save button to miss. LaunchedEffect
-    // restarts on each keystroke, so the save only fires after a pause.
+    // Autosave, debounced 500ms — no save button to miss.
     LaunchedEffect(body, type, color, icon, transparency) {
         kotlinx.coroutines.delay(500)
         vm.saveNote(note.copy(bodyText = body, type = type, color = color, icon = icon, transparency = transparency))
@@ -246,144 +432,224 @@ fun NoteEditorScreen(
 
     val doneCount = withItems.items.count { it.done }
     val totalCount = withItems.items.size
+    val title = note.headline().ifBlank { "New text" }
 
-    Column(Modifier.fillMaxSize()) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
-            }
-            Text(
-                text = if (fullscreen) "Full-screen editor" else "Edit note",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = SaifTokens.Text,
-                modifier = Modifier.weight(1f)
-            )
-            IconButton(onClick = { showDelete = true }) {
-                Icon(Icons.Filled.Delete, contentDescription = "Delete note", tint = SaifTokens.Danger)
-            }
-        }
+    fun currentNote() = note.copy(
+        bodyText = body, type = type, color = color,
+        icon = icon, transparency = transparency
+    )
 
-        if (type == "checklist") {
-            LazyColumn(
-                Modifier
-                    .weight(1f)
-                    .padding(horizontal = 16.dp)
-            ) {
-                items(withItems.items, key = { it.id }) { item ->
-                    ChecklistRow(
-                        item = item,
-                        onToggle = { vm.toggleItem(item) },
-                        onTextChange = { vm.updateItemText(item, it) },
-                        onDelete = { vm.deleteItem(item) }
-                    )
-                }
-                item {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = newItemText,
-                            onValueChange = { newItemText = it },
-                            placeholder = { Text("Add an item") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        SaifButton(text = "Add", onClick = {
-                            if (newItemText.isNotBlank()) {
-                                vm.addItem(noteId, newItemText.trim())
-                                newItemText = ""
+    Scaffold(
+        topBar = {
+            AppTopBar(
+                title = title,
+                onBack = onBack,
+                actions = {
+                    if (!fullscreen) {
+                        SmallIconButton(
+                            icon = Icons.Filled.PictureInPictureAlt,
+                            description = "Float as reader",
+                            onClick = {
+                                scope.launch {
+                                    val current = currentNote()
+                                    vm.saveNote(current)
+                                    onFloat(current)
+                                }
                             }
-                        })
+                        )
                     }
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = "$doneCount of $totalCount done",
-                        fontSize = 12.sp,
-                        color = SaifTokens.TextMuted
+                    SmallIconButton(
+                        icon = Icons.Filled.Delete,
+                        description = "Delete text",
+                        onClick = { showDelete = true },
+                        tint = SaifTokens.Danger
                     )
-                }
-            }
-        } else {
-            BasicTextField(
-                value = body,
-                onValueChange = { body = it },
-                textStyle = TextStyle(fontSize = 16.sp, color = SaifTokens.Text),
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                decorationBox = { inner ->
-                    if (body.isEmpty()) {
-                        Text("Write a note…", fontSize = 16.sp, color = SaifTokens.TextMuted)
+                    Box {
+                        SmallIconButton(
+                            icon = Icons.Filled.MoreVert,
+                            description = "More options",
+                            onClick = { showOverflow = true }
+                        )
+                        DropdownMenu(
+                            expanded = showOverflow,
+                            onDismissRequest = { showOverflow = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(if (type == "checklist") "Switch to text" else "Make checklist")
+                                },
+                                onClick = {
+                                    type = if (type == "checklist") "text" else "checklist"
+                                    showOverflow = false
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Remind me…") },
+                                onClick = {
+                                    showOverflow = false
+                                    pickDateTime(context) { epochMs ->
+                                        vm.scheduleReminder(noteId, epochMs) {
+                                            ReminderScheduler(context).schedule(noteId, epochMs)
+                                        }
+                                    }
+                                }
+                            )
+                            if (withItems.reminder != null) {
+                                DropdownMenuItem(
+                                    text = { Text("Cancel reminder") },
+                                    onClick = {
+                                        showOverflow = false
+                                        vm.cancelReminder(noteId)
+                                        ReminderScheduler(context).cancel(noteId)
+                                    }
+                                )
+                            }
+                            if (!fullscreen) {
+                                DropdownMenuItem(
+                                    text = { Text("Full-screen editor") },
+                                    onClick = { showOverflow = false; onOpenFullscreen(noteId) }
+                                )
+                            }
+                        }
                     }
-                    inner()
                 }
             )
         }
-
-        if (!fullscreen) {
-            Column(Modifier.padding(16.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SaifButton(
-                        text = if (type == "checklist") "Switch to text" else "Make checklist",
-                        onClick = { type = if (type == "checklist") "text" else "checklist" }
-                    )
-                    SaifSecondaryButton(text = "Colours & icon", onClick = { showPickers = !showPickers })
+    ) { padding ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+        ) {
+            if (type == "checklist") {
+                LazyColumn(
+                    Modifier
+                        .weight(1f)
+                        .padding(horizontal = 16.dp)
+                ) {
+                    items(withItems.items, key = { it.id }) { item ->
+                        ChecklistRow(
+                            item = item,
+                            onToggle = { vm.toggleItem(item) },
+                            onTextChange = { vm.updateItemText(item, it) },
+                            onDelete = { vm.deleteItem(item) }
+                        )
+                    }
+                    item {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = newItemText,
+                                onValueChange = { newItemText = it },
+                                placeholder = { Text("Add an item") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            SmallIconButton(
+                                icon = Icons.Filled.Add,
+                                description = "Add item",
+                                onClick = {
+                                    if (newItemText.isNotBlank()) {
+                                        vm.addItem(noteId, newItemText.trim())
+                                        newItemText = ""
+                                    }
+                                }
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "$doneCount of $totalCount done",
+                            fontSize = 12.sp,
+                            color = SaifTokens.TextMuted
+                        )
+                    }
                 }
-                if (showPickers) {
-                    Spacer(Modifier.height(12.dp))
-                    Text("Colour", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.Text)
+            } else {
+                BasicTextField(
+                    value = body,
+                    onValueChange = { body = it },
+                    textStyle = TextStyle(fontSize = 16.sp, color = SaifTokens.Text),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    decorationBox = { inner ->
+                        if (body.isEmpty()) {
+                            Text("Write or paste the text to read…", fontSize = 16.sp, color = SaifTokens.TextMuted)
+                        }
+                        inner()
+                    }
+                )
+            }
+
+            withItems.reminder?.let { reminder ->
+                Row(
+                    Modifier.padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Appears ${formatTime(reminder.scheduledAt)}",
+                        fontSize = 12.sp,
+                        color = SaifTokens.TextMuted,
+                        modifier = Modifier.weight(1f)
+                    )
+                    SmallIconButton(
+                        icon = Icons.Filled.Close,
+                        description = "Cancel reminder",
+                        onClick = {
+                            vm.cancelReminder(noteId)
+                            ReminderScheduler(context).cancel(noteId)
+                        }
+                    )
+                }
+            }
+
+            if (showPickers) {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    Text("Colour", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.Text)
                     Spacer(Modifier.height(8.dp))
                     ColourPicker(selected = color, onSelect = { color = it })
                     Spacer(Modifier.height(12.dp))
-                    Text("Icon", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.Text)
+                    Text("Icon", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.Text)
                     Spacer(Modifier.height(8.dp))
                     IconPicker(selected = icon, onSelect = { icon = it })
                     Spacer(Modifier.height(12.dp))
                     TransparencySlider(value = transparency, onChange = { transparency = it })
                 }
-                Spacer(Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SaifButton(text = "Float this note", onClick = {
-                        scope.launch {
-                            val current = note.copy(
-                                bodyText = body, type = type, color = color,
-                                icon = icon, transparency = transparency
-                            )
-                            vm.saveNote(current)
-                            onFloat(current)
-                        }
-                    })
-                    SaifSecondaryButton(text = "Remind me…", onClick = {
-                        pickDateTime(context) { epochMs ->
-                            vm.scheduleReminder(noteId, epochMs) {
-                                ReminderScheduler(context).schedule(noteId, epochMs)
+            }
+
+            if (!fullscreen) {
+                // Slim icon bar — 48dp, icons only. Colour/icon/transparency
+                // live behind the palette icon; reminder behind the alarm.
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    SmallIconButton(
+                        icon = Icons.Filled.Checklist,
+                        description = if (type == "checklist") "Switch to text" else "Make checklist",
+                        onClick = { type = if (type == "checklist") "text" else "checklist" },
+                        tint = if (type == "checklist") SaifTokens.Accent else SaifTokens.Text
+                    )
+                    SmallIconButton(
+                        icon = Icons.Filled.Palette,
+                        description = "Colour and icon",
+                        onClick = { showPickers = !showPickers },
+                        tint = if (showPickers) SaifTokens.Accent else SaifTokens.Text
+                    )
+                    SmallIconButton(
+                        icon = Icons.Filled.AlarmAdd,
+                        description = "Remind me",
+                        onClick = {
+                            pickDateTime(context) { epochMs ->
+                                vm.scheduleReminder(noteId, epochMs) {
+                                    ReminderScheduler(context).schedule(noteId, epochMs)
+                                }
                             }
                         }
-                    })
-                }
-                TextButton(onClick = { onOpenFullscreen(noteId) }) {
-                    Text("Open full-screen editor", color = SaifTokens.Accent, fontSize = 14.sp)
-                }
-                withItems.reminder?.let { reminder ->
-                    Spacer(Modifier.height(8.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "This note will appear at ${formatTime(reminder.scheduledAt)}.",
-                            fontSize = 12.sp,
-                            color = SaifTokens.TextMuted,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TextButton(onClick = {
-                            vm.cancelReminder(noteId)
-                            ReminderScheduler(context).cancel(noteId)
-                        }) { Text("Cancel", color = SaifTokens.Danger, fontSize = 12.sp) }
-                    }
+                    )
                 }
             }
         }
@@ -392,14 +658,14 @@ fun NoteEditorScreen(
     if (showDelete) {
         AlertDialog(
             onDismissRequest = { showDelete = false },
-            title = { Text("Delete this note?", color = SaifTokens.Text) },
-            text = { Text("Delete this note? This can't be undone.", color = SaifTokens.TextMuted) },
+            title = { Text("Delete this text?", color = SaifTokens.Text) },
+            text = { Text("This can't be undone.", color = SaifTokens.TextMuted) },
             confirmButton = {
-                SaifDangerButton(text = "Delete", onClick = {
+                TextButton(onClick = {
                     vm.deleteNote(noteId)
                     showDelete = false
                     onBack()
-                })
+                }) { Text("Delete", color = SaifTokens.Danger) }
             },
             dismissButton = {
                 TextButton(onClick = { showDelete = false }) { Text("Keep it") }
@@ -408,7 +674,7 @@ fun NoteEditorScreen(
     }
 }
 
-/** S07 — Reminder picker: platform date + time dialogs; past time is an error. */
+/** Reminder picker: platform date + time dialogs; past time is an error. */
 fun pickDateTime(context: android.content.Context, onPicked: (Long) -> Unit) {
     val now = Calendar.getInstance()
     var errorShown = false
@@ -441,42 +707,134 @@ fun pickDateTime(context: android.content.Context, onPicked: (Long) -> Unit) {
 }
 
 // ---------------------------------------------------------------------------
-// S10 — Settings
+// Settings — Appearance (theme), Reader defaults, Floating, About.
+// Small controls only: radio rows, switches, one slider.
 // ---------------------------------------------------------------------------
 @Composable
 fun SettingsScreen(
     vm: NotesViewModel,
     onOpenAbout: () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onThemeChange: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val hiddenAll by vm.hiddenAll.collectAsState()
-    var menuBubble by remember { mutableStateOf(FloatingService.isMenuBubbleEnabled(context)) }
+    var menuBubble by remember { mutableStateOf(SaifPrefs.isMenuBubbleEnabled(context)) }
+    var theme by remember { mutableStateOf(SaifPrefs.getTheme(context)) }
+    var readerFontSp by remember { mutableStateOf(SaifPrefs.getReaderFontSp(context)) }
+    var readerSpeed by remember { mutableStateOf(SaifPrefs.getReaderSpeed(context)) }
+    var defaultTransparency by remember { mutableStateOf(SaifPrefs.getDefaultTransparency(context)) }
     val overlayAllowed = remember { FloatingService.canDrawOverlays(context) }
     val alarmAllowed = remember { ReminderScheduler(context).canScheduleExactAlarms() }
-    var defaultTransparency by remember { mutableStateOf(1.0f) }
 
-    Column(Modifier.fillMaxSize()) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
-            }
-            Text("Settings", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.Text)
-        }
+    Scaffold(
+        topBar = { AppTopBar(title = "Settings", onBack = onBack) }
+    ) { padding ->
         Column(
             Modifier
-                .padding(horizontal = 16.dp)
-                .fillMaxWidth(),
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Text("Floating notes", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.Text)
+            Text("Appearance", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.TextMuted)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                for ((value, label) in listOf(
+                    SaifPrefs.THEME_DARK to "Dark",
+                    SaifPrefs.THEME_LIGHT to "Light",
+                    SaifPrefs.THEME_SYSTEM to "System default"
+                )) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                theme = value
+                                SaifPrefs.setTheme(context, value)
+                                onThemeChange(value)
+                            }
+                    ) {
+                        RadioButton(
+                            selected = theme == value,
+                            onClick = {
+                                theme = value
+                                SaifPrefs.setTheme(context, value)
+                                onThemeChange(value)
+                            }
+                        )
+                        Text(label, fontSize = 15.sp, color = SaifTokens.Text)
+                    }
+                }
+            }
+            Text("Reader", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.TextMuted)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Hide all notes", modifier = Modifier.weight(1f), color = SaifTokens.Text)
+                Text("Text size", fontSize = 15.sp, color = SaifTokens.Text, modifier = Modifier.weight(1f))
+                SmallIconButton(
+                    icon = Icons.Filled.Remove,
+                    description = "Smaller text",
+                    onClick = {
+                        readerFontSp = (readerFontSp - 2f)
+                            .coerceIn(SaifPrefs.READER_FONT_MIN_SP, SaifPrefs.READER_FONT_MAX_SP)
+                        SaifPrefs.setReaderFontSp(context, readerFontSp)
+                    }
+                )
+                Text(
+                    "${readerFontSp.toInt()}sp",
+                    fontSize = 14.sp,
+                    color = SaifTokens.Text,
+                    modifier = Modifier.width(44.dp),
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+                SmallIconButton(
+                    icon = Icons.Filled.Add,
+                    description = "Larger text",
+                    onClick = {
+                        readerFontSp = (readerFontSp + 2f)
+                            .coerceIn(SaifPrefs.READER_FONT_MIN_SP, SaifPrefs.READER_FONT_MAX_SP)
+                        SaifPrefs.setReaderFontSp(context, readerFontSp)
+                    }
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Auto-scroll speed", fontSize = 15.sp, color = SaifTokens.Text, modifier = Modifier.weight(1f))
+                for (i in 0..2) {
+                    val selected = readerSpeed == i
+                    Box(
+                        Modifier
+                            .padding(horizontal = 2.dp)
+                            .border(
+                                1.dp,
+                                if (selected) SaifTokens.Accent else SaifTokens.Border,
+                                RoundedCornerShape(8.dp)
+                            )
+                            .background(
+                                if (selected) SaifTokens.Accent.copy(alpha = 0.15f)
+                                else androidx.compose.ui.graphics.Color.Transparent,
+                                RoundedCornerShape(8.dp)
+                            )
+                            .clickable {
+                                readerSpeed = i
+                                SaifPrefs.setReaderSpeed(context, i)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            SaifPrefs.READER_SPEED_LABELS[i],
+                            fontSize = 13.sp,
+                            color = if (selected) SaifTokens.Accent else SaifTokens.TextMuted
+                        )
+                    }
+                }
+            }
+            Text(
+                "Tip: in the floating reader, tap the text to show the controls — play, speed, text size. Touching the text pauses auto-scroll.",
+                fontSize = 12.sp,
+                color = SaifTokens.TextMuted
+            )
+            Text("Floating", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.TextMuted)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Hide all floating texts", modifier = Modifier.weight(1f), fontSize = 15.sp, color = SaifTokens.Text)
                 Switch(
                     checked = hiddenAll,
                     onCheckedChange = { hidden ->
@@ -487,72 +845,77 @@ fun SettingsScreen(
                 )
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Floating menu bubble", modifier = Modifier.weight(1f), color = SaifTokens.Text)
+                Text("Floating menu bubble", modifier = Modifier.weight(1f), fontSize = 15.sp, color = SaifTokens.Text)
                 Switch(
                     checked = menuBubble,
                     onCheckedChange = { enabled ->
                         menuBubble = enabled
+                        SaifPrefs.setMenuBubbleEnabled(context, enabled)
                         FloatingService.setMenuBubble(context, enabled)
                     }
                 )
             }
             Text(
-                "Off by default — the little ≡ bubble over other apps. Turn it on only if you want quick access to your notes from anywhere.",
+                "Off by default — the little ≡ bubble over other apps. Turn it on only if you want quick access from anywhere.",
                 fontSize = 12.sp,
                 color = SaifTokens.TextMuted
             )
-            Text(
-                "Tip: double-tap a floating note's title bar to open it in the full editor.",
-                fontSize = 12.sp,
-                color = SaifTokens.TextMuted
+            TransparencySlider(
+                value = defaultTransparency,
+                onChange = {
+                    defaultTransparency = it
+                    SaifPrefs.setDefaultTransparency(context, it)
+                }
             )
+            Text("Default transparency for new floating texts.", fontSize = 12.sp, color = SaifTokens.TextMuted)
             Text(
                 text = if (overlayAllowed) "Overlay permission: on"
-                else "Overlay permission: off — floating notes can't appear until it's on.",
+                else "Overlay permission: off — floating texts can't appear until it's on.",
                 fontSize = 14.sp,
                 color = SaifTokens.TextMuted
             )
             if (!overlayAllowed) {
-                SaifButton(text = "Turn on overlay permission", onClick = {
+                TextButton(onClick = {
                     context.startActivity(
                         Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
                             data = Uri.parse("package:${context.packageName}")
                         }
                     )
-                })
+                }) { Text("Turn on overlay permission", color = SaifTokens.Accent, fontSize = 14.sp) }
             }
-            TransparencySlider(value = defaultTransparency, onChange = { defaultTransparency = it })
             Text(
-                "Default transparency for new notes.",
-                fontSize = 12.sp,
-                color = SaifTokens.TextMuted
-            )
-            Text("Reminders", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.Text)
-            Text(
-                text = if (alarmAllowed) "Exact alarms: on — reminders will appear on time, even in battery saving mode."
-                else "Exact alarms: off — reminders may be late. Turn on exact alarms in Settings.",
+                text = if (alarmAllowed) "Exact alarms: on — reminders appear on time."
+                else "Exact alarms: off — reminders may be late.",
                 fontSize = 14.sp,
                 color = SaifTokens.TextMuted
             )
-            Text("Sync", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.Text)
-            Text(
-                text = "Sync is not available yet — your notes stay on this device. No account needed.",
-                fontSize = 14.sp,
-                color = SaifTokens.TextMuted
-            )
-            SaifSecondaryButton(text = "About SaifNote", onClick = onOpenAbout)
-            Spacer(Modifier.height(8.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenAbout)
+                    .padding(vertical = 8.dp)
+            ) {
+                Text("About SaifNote", fontSize = 15.sp, color = SaifTokens.Text, modifier = Modifier.weight(1f))
+                Icon(
+                    androidx.compose.material.icons.Icons.Filled.ChevronRight,
+                    contentDescription = null,
+                    tint = SaifTokens.TextMuted,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
             Text(
                 text = "SaifNote 1.0.0 • bd.info.saif.note",
                 fontSize = 12.sp,
                 color = SaifTokens.TextMuted
             )
+            Spacer(Modifier.height(24.dp))
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Splash screen — brand mark + S swoosh motif, shown briefly on launch.
+// Splash — minimal: small centred logo + name only. No swoosh, no tagline.
 // ---------------------------------------------------------------------------
 @Composable
 fun SplashScreen() {
@@ -563,84 +926,69 @@ fun SplashScreen() {
         contentAlignment = Alignment.Center
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Image(
-                painter = painterResource(R.drawable.logo_mark),
+            androidx.compose.foundation.Image(
+                painter = androidx.compose.ui.res.painterResource(bd.info.saif.note.R.drawable.logo_mark),
                 contentDescription = "SaifNote logo",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.size(160.dp).padding(12.dp)
+                contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                modifier = Modifier.size(96.dp).padding(10.dp)
             )
-            Spacer(Modifier.height(12.dp))
-            SwooshGraphic(Modifier.width(200.dp).height(72.dp))
-            Spacer(Modifier.height(16.dp))
-            Text("SaifNote", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = SaifTokens.Text)
-            Spacer(Modifier.height(4.dp))
-            Text("Notes that follow you.", fontSize = 14.sp, color = SaifTokens.TextMuted)
+            Spacer(Modifier.height(8.dp))
+            Text("SaifNote", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = SaifTokens.Text)
         }
     }
 }
 
-// About screen — copy from replica/about.md
+// About screen — copy from replica/about.md, restyled to the new system.
 // ---------------------------------------------------------------------------
 @Composable
 fun AboutScreen(onBack: () -> Unit) {
-    Column(Modifier.fillMaxSize()) {
-        Row(
+    Scaffold(
+        topBar = { AppTopBar(title = "About SaifNote", onBack = onBack) }
+    ) { padding ->
+        androidx.compose.foundation.lazy.LazyColumn(
             Modifier
-                .fillMaxWidth()
-                .padding(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
-            }
-            Text("About SaifNote", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.Text)
-        }
-        LazyColumn(
-            Modifier.padding(horizontal = 16.dp),
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             item {
-                // The SaifNote mark (background removed) on white — padding
-                // + Fit so the near-edge-to-edge mark is never clipped.
-                Image(
-                    painter = painterResource(R.drawable.logo_mark),
+                androidx.compose.foundation.Image(
+                    painter = androidx.compose.ui.res.painterResource(bd.info.saif.note.R.drawable.logo_mark),
                     contentDescription = "SaifNote logo",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.size(120.dp).padding(10.dp)
+                    contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                    modifier = Modifier.size(96.dp).padding(10.dp)
                 )
             }
             item {
-                SwooshGraphic(Modifier.width(160.dp).height(56.dp))
-            }
-            item {
                 Text(
-                    "SaifNote keeps your notes floating over any app you use, so what you need to remember is always at hand — without switching away from what you are doing.",
-                    fontSize = 16.sp,
+                    "SaifNote is a floating reader: keep text over any app and scroll-read it — while recording, while working, without switching away.",
+                    fontSize = 15.sp,
                     color = SaifTokens.Text
                 )
             }
             item {
                 Text(
-                    "Floating notes over any app • Floating menu • Minimise to the edge • Checklists • Reminders • Colours and icons • Adjustable transparency • Full-screen editor • Home-screen widget • Hide for movies and games • Notes stay on your device, no account needed.",
-                    fontSize = 14.sp,
+                    "Floating reader with auto-scroll • Saved texts with multi-select • Checklists • Reminders • Colours and icons • Adjustable transparency • Home-screen widget • Dark mode • Texts stay on your device, no account needed.",
+                    fontSize = 13.sp,
                     color = SaifTokens.TextMuted
                 )
             }
             item {
                 Text(
-                    "SaifNote is free and open-source. No ads, no subscriptions, no account required.",
-                    fontSize = 14.sp,
+                    "SaifNote is free. No ads, no subscriptions, no account required.",
+                    fontSize = 13.sp,
                     color = SaifTokens.Text
                 )
             }
             item {
-                Text("About the developer", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.Text)
+                Text("About the developer", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.Text)
             }
             item {
                 Text(
-                    "Saif Al-Islam — Full-Stack Software Engineer & Digital Solutions Developer, Bangladesh. \"I engineer digital solutions — from idea to production: websites, applications, software, APIs and automation built around real needs.\" Focus: Web • Software • APIs • Automation. Communication: English • বাংলা. Website: saif.info.bd",
-                    fontSize = 14.sp,
+                    "Saif Al-Islam — Full-Stack Software Engineer & Digital Solutions Developer, Bangladesh. Focus: Web • Software • APIs • Automation. Communication: English • বাংলা. Website: saif.info.bd",
+                    fontSize = 13.sp,
                     color = SaifTokens.TextMuted
                 )
             }

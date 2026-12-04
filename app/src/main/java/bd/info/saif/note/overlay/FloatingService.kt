@@ -12,11 +12,11 @@ import android.graphics.Color as AndroidColor
 import android.graphics.Paint
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
-import android.text.Editable
-import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -24,11 +24,11 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
-import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import kotlin.math.abs
 import androidx.compose.ui.graphics.toArgb
@@ -40,6 +40,7 @@ import bd.info.saif.note.data.AppDatabase
 import bd.info.saif.note.data.ChecklistItemEntity
 import bd.info.saif.note.data.NoteEntity
 import bd.info.saif.note.data.NotesRepository
+import bd.info.saif.note.data.SaifPrefs
 import bd.info.saif.note.design.SaifTokens
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -82,24 +83,20 @@ class FloatingService : Service() {
         const val EXTRA_NOTE_ID = "note_id"
         private const val NOTIF_ID = 1001
         private const val CHANNEL_ID = "saifnote_overlay"
-        private const val PREFS_NAME = "saifnote_prefs"
-        private const val KEY_MENU_BUBBLE = "menu_bubble"
         /** Resize limits for the corner grip, in dp. */
         private const val MIN_WIDTH_DP = 200
         private const val MIN_HEIGHT_DP = 160
 
         /**
          * Menu bubble (S05) is opt-in, default OFF (redesign 2026-12-04 — the
-         * always-on bubble annoyed the user). Stored in SharedPreferences so
-         * it survives process death; the service reads it before showing.
+         * always-on bubble annoyed the user). Stored in SaifPrefs so it
+         * survives process death; the service reads it before showing.
          */
         fun isMenuBubbleEnabled(context: Context): Boolean =
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getBoolean(KEY_MENU_BUBBLE, false)
+            SaifPrefs.isMenuBubbleEnabled(context)
 
         fun setMenuBubble(context: Context, enabled: Boolean) {
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-                .putBoolean(KEY_MENU_BUBBLE, enabled).apply()
+            SaifPrefs.setMenuBubbleEnabled(context, enabled)
             context.startService(
                 Intent(context, FloatingService::class.java).apply {
                     action = if (enabled) ACTION_MENU_BUBBLE_ON else ACTION_MENU_BUBBLE_OFF
@@ -144,6 +141,7 @@ class FloatingService : Service() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val handler = Handler(Looper.getMainLooper())
     private lateinit var windowManager: WindowManager
     private lateinit var repo: NotesRepository
     private val windows = mutableMapOf<String, FloatingWindow>()
@@ -159,11 +157,26 @@ class FloatingService : Service() {
         val params: WindowManager.LayoutParams,
         var docked: Boolean = false,
         var dockParams: WindowManager.LayoutParams? = null,
-        var dockView: View? = null
+        var dockView: View? = null,
+        // Reader state (reader-first rebuild): the scroll view, the text,
+        // the auto-hide control strip, and the auto-scroll runnables.
+        var readerScroll: ScrollView? = null,
+        var readerText: TextView? = null,
+        var readerStrip: View? = null,
+        var playPauseLabel: TextView? = null,
+        var speedLabel: TextView? = null,
+        var autoScrolling: Boolean = false,
+        var fontSp: Float = SaifPrefs.READER_FONT_DEFAULT_SP,
+        var speed: Int = 1,
+        var scrollRunnable: Runnable? = null,
+        var hideStripRunnable: Runnable? = null
     )
 
     override fun onCreate() {
         super.onCreate()
+        // The service outlives the activity: apply the stored theme here so
+        // classic views read the same palette as Compose.
+        SaifTokens.applyTheme(SaifPrefs.isDark(this))
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         repo = NotesRepository(AppDatabase.get(this).noteDao())
         ensureChannel()
@@ -271,6 +284,7 @@ class FloatingService : Service() {
 
     private fun removeAllWindows() {
         windows.values.toList().forEach { w ->
+            stopAutoScroll(w)
             try {
                 windowManager.removeView(w.root)
             } catch (_: IllegalArgumentException) {
@@ -288,6 +302,7 @@ class FloatingService : Service() {
 
     private fun removeWindow(noteId: String) {
         val w = windows.remove(noteId) ?: return
+        stopAutoScroll(w)
         try {
             windowManager.removeView(w.root)
         } catch (_: IllegalArgumentException) {
@@ -331,6 +346,7 @@ class FloatingService : Service() {
         ).apply { gravity = Gravity.TOP or Gravity.START }
 
     private fun createWindow(note: NoteEntity): FloatingWindow {
+        SaifTokens.applyTheme(SaifPrefs.isDark(this))
         // FrameLayout root: content fills it, the resize grip floats over the
         // bottom-right corner. Soft shadow via elevation (rounded background
         // gives the outline); the window itself is the note colour.
@@ -379,14 +395,18 @@ class FloatingService : Service() {
         header.addView(close)
         content.addView(header)
 
-        // Body: text editor or checklist. No footer — the only way from a
-        // floating note to the full editor is double-tapping the title bar.
+        // Body: the READER (text notes) or a checklist. No footer — the only
+        // way from a floating note to the full editor is double-tapping the
+        // title bar. The reader is read-only here: editing lives in the
+        // editor, reading lives here.
         if (note.type == "checklist") {
             content.addView(buildChecklistBody(window, note))
         } else {
-            content.addView(buildTextBody(window, note))
+            content.addView(buildReaderBody(window, note))
         }
         root.addView(content)
+        // Reader control strip on top of the content (added last = drawn last).
+        window.readerStrip?.let { root.addView(it) }
 
         // Corner resize grip, desktop-window style: three diagonal lines,
         // not a button. Drag it to resize; limits + save on release.
@@ -522,7 +542,7 @@ class FloatingService : Service() {
     /** Desktop-style corner grip: three short diagonal lines, not a button. */
     private class ResizeGripView(context: Context) : View(context) {
         private val paint = Paint().apply {
-            color = AndroidColor.argb(150, 91, 100, 112)
+            color = AndroidColor.argb(150, 154, 163, 176)
             strokeWidth = 5f
             strokeCap = Paint.Cap.ROUND
         }
@@ -537,44 +557,177 @@ class FloatingService : Service() {
         }
     }
 
-    private fun buildTextBody(window: FloatingWindow, note: NoteEntity): View {
-        val edit = EditText(this).apply {
-            setText(note.bodyText)
-            hint = "Write a note…"
+    /**
+     * The READER (reader-first rebuild) — the floating window's main job.
+     * A scrollable, read-only text view: the user floats a script over
+     * another app and scroll-reads it while recording. Tap the text to
+     * show the slim control strip (play/pause auto-scroll, speed, text
+     * size); it auto-hides after 4 seconds, so nothing persists on screen
+     * except minimise (—) + close (×). Touching/dragging the text pauses
+     * auto-scroll immediately.
+     */
+    private fun buildReaderBody(window: FloatingWindow, note: NoteEntity): View {
+        window.fontSp = SaifPrefs.getReaderFontSp(this)
+        window.speed = SaifPrefs.getReaderSpeed(this)
+
+        val text = TextView(this).apply {
+            this.text = note.bodyText.ifBlank { "Empty text" }
             setTextColor(SaifTokens.Text.toArgb())
-            setHintTextColor(SaifTokens.TextMuted.toArgb())
-            background = null
-            textSize = 16f
-            isSingleLine = false
+            textSize = window.fontSp
+            setLineSpacing(0f, 1.35f)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        window.readerText = text
+
+        val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
             )
-            // Tap to edit: make the window focusable so the keyboard opens.
-            setOnTouchListener { v, _ ->
-                makeFocusable(window)
-                v.requestFocus()
-                (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-                    .showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)
-                false
-            }
-            addTextChangedListener(object : TextWatcher {
-                private var pending: Runnable? = null
-                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
-                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
-                override fun afterTextChanged(s: Editable?) {
-                    pending?.let { removeCallbacks(it) }
-                    val save = Runnable {
-                        scope.launch {
-                            val current = repo.getNote(note.id) ?: return@launch
-                            repo.updateNote(current.copy(bodyText = s?.toString().orEmpty()))
-                        }
-                    }
-                    pending = save
-                    postDelayed(save, 500)
-                }
-            })
+            isVerticalScrollBarEnabled = false
+            addView(text)
         }
-        return edit
+        window.readerScroll = scroll
+
+        // Slim control strip, overlaid at the bottom of the window.
+        val strip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(ColorUtils.setAlphaComponent(SaifTokens.SurfaceElevated.toArgb(), 235))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), SaifTokens.Border.toArgb())
+            }
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                bottomMargin = dp(36)
+            }
+            visibility = View.GONE
+        }
+        val playPause = stripControl("▶", "Play auto-scroll") {
+            setAutoScroll(window, !window.autoScrolling)
+        }
+        val speed = stripControl(SaifPrefs.READER_SPEED_LABELS[window.speed], "Auto-scroll speed") {
+            window.speed = (window.speed + 1) % 3
+            SaifPrefs.setReaderSpeed(this, window.speed)
+            window.speedLabel?.text = SaifPrefs.READER_SPEED_LABELS[window.speed]
+            showStrip(window)
+        }
+        val smaller = stripControl("A−", "Smaller text") {
+            window.fontSp = (window.fontSp - 2f)
+                .coerceIn(SaifPrefs.READER_FONT_MIN_SP, SaifPrefs.READER_FONT_MAX_SP)
+            SaifPrefs.setReaderFontSp(this, window.fontSp)
+            window.readerText?.textSize = window.fontSp
+            showStrip(window)
+        }
+        val larger = stripControl("A+", "Larger text") {
+            window.fontSp = (window.fontSp + 2f)
+                .coerceIn(SaifPrefs.READER_FONT_MIN_SP, SaifPrefs.READER_FONT_MAX_SP)
+            SaifPrefs.setReaderFontSp(this, window.fontSp)
+            window.readerText?.textSize = window.fontSp
+            showStrip(window)
+        }
+        window.playPauseLabel = playPause
+        window.speedLabel = speed
+        strip.addView(playPause)
+        strip.addView(speed)
+        strip.addView(smaller)
+        strip.addView(larger)
+        window.readerStrip = strip
+        // NOTE: the strip is attached to the root by createWindow AFTER the
+        // content, so it draws on top of the scrolling text.
+
+        // Tap toggles the strip; any touch pauses auto-scroll at once.
+        var downX = 0f
+        var downY = 0f
+        var downTime = 0L
+        scroll.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    downTime = SystemClock.uptimeMillis()
+                    if (window.autoScrolling) setAutoScroll(window, false)
+                }
+                MotionEvent.ACTION_UP -> {
+                    val moved = abs(event.rawX - downX) > dp(8) ||
+                        abs(event.rawY - downY) > dp(8)
+                    if (!moved && SystemClock.uptimeMillis() - downTime < 400) {
+                        toggleStrip(window)
+                    }
+                }
+            }
+            false
+        }
+        return scroll
+    }
+
+    private fun stripControl(text: String, description: String, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            this.text = text
+            contentDescription = description
+            textSize = 16f
+            setTextColor(SaifTokens.Text.toArgb())
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            minWidth = dp(44)
+            minimumWidth = dp(44)
+            minHeight = dp(36)
+            minimumHeight = dp(36)
+            setOnClickListener { onClick() }
+        }
+
+    private fun toggleStrip(window: FloatingWindow) {
+        if (window.readerStrip?.visibility == View.VISIBLE) hideStrip(window)
+        else showStrip(window)
+    }
+
+    private fun showStrip(window: FloatingWindow) {
+        window.readerStrip?.visibility = View.VISIBLE
+        window.hideStripRunnable?.let { handler.removeCallbacks(it) }
+        val hide = Runnable { hideStrip(window) }
+        window.hideStripRunnable = hide
+        handler.postDelayed(hide, 4000)
+    }
+
+    private fun hideStrip(window: FloatingWindow) {
+        window.hideStripRunnable?.let { handler.removeCallbacks(it) }
+        window.readerStrip?.visibility = View.GONE
+    }
+
+    /** Auto-scroll (teleprompter): scrolls the reader a few px every 50ms.
+     *  Stops by itself at the bottom. Speeds are app-wide reader defaults. */
+    private fun setAutoScroll(window: FloatingWindow, play: Boolean) {
+        window.autoScrolling = play
+        window.playPauseLabel?.text = if (play) "⏸" else "▶"
+        window.playPauseLabel?.contentDescription =
+            if (play) "Pause auto-scroll" else "Play auto-scroll"
+        window.scrollRunnable?.let { handler.removeCallbacks(it) }
+        if (!play) return
+        val tick = object : Runnable {
+            override fun run() {
+                val scroll = window.readerScroll ?: return
+                val text = window.readerText ?: return
+                val maxScroll = (text.height - scroll.height).coerceAtLeast(0)
+                if (scroll.scrollY >= maxScroll) {
+                    setAutoScroll(window, false)
+                    return
+                }
+                scroll.scrollBy(0, SaifPrefs.READER_SPEED_PX[window.speed])
+                handler.postDelayed(this, 50)
+            }
+        }
+        window.scrollRunnable = tick
+        handler.postDelayed(tick, 50)
+        showStrip(window)
+    }
+
+    private fun stopAutoScroll(window: FloatingWindow) {
+        window.autoScrolling = false
+        window.scrollRunnable?.let { handler.removeCallbacks(it) }
+        window.hideStripRunnable?.let { handler.removeCallbacks(it) }
     }
 
     private fun buildChecklistBody(window: FloatingWindow, note: NoteEntity): View {
@@ -779,32 +932,23 @@ class FloatingService : Service() {
                         }
                     })
                 }
-                menu.addView(Button(this@FloatingService).apply {
-                    text = "New note"
-                    setOnClickListener {
-                        removeMenu()
-                        scope.launch {
-                            val id = repo.createNote()
-                            addOrBringToFront(id)
-                        }
+                menu.addView(menuItem("New note") {
+                    removeMenu()
+                    scope.launch {
+                        val id = repo.createNote()
+                        addOrBringToFront(id)
                     }
                 })
-                menu.addView(Button(this@FloatingService).apply {
-                    text = "Hide all notes"
-                    setOnClickListener {
-                        removeMenu()
-                        hiddenAll = true
-                        removeAllWindows()
-                    }
+                menu.addView(menuItem("Hide all notes") {
+                    removeMenu()
+                    hiddenAll = true
+                    removeAllWindows()
                 })
-                menu.addView(Button(this@FloatingService).apply {
-                    text = "Open SaifNote"
-                    setOnClickListener {
-                        removeMenu()
-                        startActivity(Intent(this@FloatingService, MainActivity::class.java).apply {
-                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                        })
-                    }
+                menu.addView(menuItem("Open SaifNote") {
+                    removeMenu()
+                    startActivity(Intent(this@FloatingService, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    })
                 })
             }
         }
@@ -841,14 +985,31 @@ class FloatingService : Service() {
         }
     }
 
-    private fun smallButton(text: String, description: String, onClick: () -> Unit): Button =
-        Button(this).apply {
+    /** Small text icons for the header (— / ×): 24dp glyph, 32dp target.
+     *  No Button chrome anywhere in the floating window. */
+    private fun smallButton(text: String, description: String, onClick: () -> Unit): TextView =
+        TextView(this).apply {
             this.text = text
             contentDescription = description
+            textSize = 18f
+            setTextColor(SaifTokens.TextMuted.toArgb())
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            minWidth = dp(32)
+            minimumWidth = dp(32)
+            minHeight = dp(32)
+            minimumHeight = dp(32)
             setOnClickListener { onClick() }
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            minHeight = dp(48)
-            minimumHeight = dp(48)
+        }
+
+    /** Menu row — plain text, no Button chrome. */
+    private fun menuItem(text: String, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = 16f
+            setTextColor(SaifTokens.Text.toArgb())
+            setPadding(dp(8), dp(12), dp(8), dp(12))
+            setOnClickListener { onClick() }
         }
 
     private fun noteHeadline(note: NoteEntity): String {

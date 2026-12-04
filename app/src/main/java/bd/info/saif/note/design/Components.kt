@@ -1,10 +1,10 @@
 package bd.info.saif.note.design
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,15 +17,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.res.painterResource
-import bd.info.saif.note.R
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Alarm
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Book
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Favorite
@@ -34,24 +29,25 @@ import androidx.compose.material.icons.filled.Note
 import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Work
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -61,6 +57,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import bd.info.saif.note.R
 import bd.info.saif.note.data.ChecklistItemEntity
 import bd.info.saif.note.data.NoteEntity
 import java.text.SimpleDateFormat
@@ -89,76 +86,174 @@ fun NoteEntity.headline(): String {
 fun formatTime(epochMs: Long): String =
     SimpleDateFormat("d MMM yyyy, h:mm a", Locale.getDefault()).format(Date(epochMs))
 
-/** S01/S09 — NoteCard: colour, icon, checklist progress. */
+/**
+ * The one top bar, used on every screen — same order, same sizes, same
+ * spacing: back (←) far left when present, title, actions (24dp icons)
+ * far right. No screen invents its own header.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AppTopBar(
+    title: String,
+    onBack: (() -> Unit)? = null,
+    actions: @Composable () -> Unit = {}
+) {
+    TopAppBar(
+        title = {
+            Text(
+                text = title,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SaifTokens.Text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        navigationIcon = {
+            if (onBack != null) {
+                IconButton(onClick = onBack) {
+                    Icon(
+                        Icons.Filled.ArrowBack,
+                        contentDescription = "Back",
+                        tint = SaifTokens.Text,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+        },
+        actions = actions,
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = SaifTokens.Bg)
+    )
+}
+
+/** Small icon button — the only "button" in the UI. 24dp icon, 40dp target. */
+@Composable
+fun SmallIconButton(
+    icon: ImageVector,
+    description: String,
+    onClick: () -> Unit,
+    tint: androidx.compose.ui.graphics.Color = SaifTokens.Text,
+    enabled: Boolean = true
+) {
+    IconButton(onClick = onClick, enabled = enabled) {
+        Icon(
+            imageVector = icon,
+            contentDescription = description,
+            tint = tint,
+            modifier = Modifier.size(24.dp)
+        )
+    }
+}
+
+/** NoteCard — one quiet design in both themes: dark/light surface, a 4dp
+ *  accent strip in the note colour, icon + headline + preview + date.
+ *  No pastel fills, no big art. `selected` shows the accent ring + check
+ *  used by multi-select; `onLongClick` enters selection mode. */
 @Composable
 fun NoteCard(
     note: NoteEntity,
     doneCount: Int = 0,
     totalCount: Int = 0,
+    selected: Boolean = false,
     onClick: () -> Unit,
+    onLongClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Card(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = SaifTokens.noteColor(note.color))
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .then(
+                if (selected) Modifier.border(2.dp, SaifTokens.Accent, RoundedCornerShape(12.dp))
+                else Modifier
+            ),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = SaifTokens.Surface)
     ) {
-        Column(Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = noteIcon(note.icon),
-                    contentDescription = null,
-                    tint = SaifTokens.Text,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = note.headline().ifBlank { "Empty note" },
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = SaifTokens.Text,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            if (note.type == "checklist" && totalCount > 0) {
-                Spacer(Modifier.height(8.dp))
-                LinearProgressIndicator(
-                    progress = { doneCount.toFloat() / totalCount },
-                    modifier = Modifier.fillMaxWidth(),
-                    color = SaifTokens.Accent,
-                    trackColor = SaifTokens.Border
-                )
+        Row(Modifier.fillMaxWidth()) {
+            Box(
+                Modifier
+                    .width(4.dp)
+                    .height(88.dp)
+                    .background(SaifTokens.noteAccent(note.color))
+            )
+            Column(
+                Modifier
+                    .weight(1f)
+                    .padding(12.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (selected) {
+                        Box(
+                            Modifier
+                                .size(20.dp)
+                                .clip(CircleShape)
+                                .background(SaifTokens.Accent),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Filled.Check,
+                                contentDescription = null,
+                                tint = SaifTokens.OnAccent,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                    } else {
+                        Icon(
+                            imageVector = noteIcon(note.icon),
+                            contentDescription = null,
+                            tint = SaifTokens.TextMuted,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(
+                        text = note.headline().ifBlank { "Empty text" },
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SaifTokens.Text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if (note.type == "checklist" && totalCount > 0) {
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { doneCount.toFloat() / totalCount },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = SaifTokens.noteAccent(note.color),
+                        trackColor = SaifTokens.Border
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "$doneCount of $totalCount done",
+                        fontSize = 12.sp,
+                        color = SaifTokens.TextMuted
+                    )
+                } else if (note.bodyText.lines().size > 1) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = note.bodyText.lines().drop(1).joinToString(" ").trim(),
+                        fontSize = 13.sp,
+                        color = SaifTokens.TextMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "$doneCount of $totalCount done",
-                    fontSize = 12.sp,
+                    text = formatTime(note.updatedAt),
+                    fontSize = 11.sp,
                     color = SaifTokens.TextMuted
                 )
-            } else if (note.bodyText.lines().size > 1) {
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = note.bodyText.lines().drop(1).joinToString(" ").trim(),
-                    fontSize = 14.sp,
-                    color = SaifTokens.Text,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = formatTime(note.updatedAt),
-                fontSize = 12.sp,
-                color = SaifTokens.TextMuted
-            )
         }
     }
 }
 
-/** S02/S03 — ChecklistRow: 48dp row, 24dp checkbox. */
+/** ChecklistRow: 48dp row, 24dp checkbox, small trash icon (no text button). */
 @Composable
 fun ChecklistRow(
     item: ChecklistItemEntity,
@@ -190,13 +285,16 @@ fun ChecklistRow(
             ),
             modifier = Modifier.weight(1f)
         )
-        TextButton(onClick = onDelete) {
-            Text("Delete", color = SaifTokens.Danger, fontSize = 12.sp)
-        }
+        SmallIconButton(
+            icon = Icons.Filled.Delete,
+            description = "Delete item",
+            onClick = onDelete,
+            tint = SaifTokens.Danger
+        )
     }
 }
 
-/** S08 — ColourPicker: 6 swatches, 40dp, selected ring + check (not colour-only). */
+/** ColourPicker: 6 swatches, 32dp, selected ring + check (not colour-only). */
 @Composable
 fun ColourPicker(
     selected: String,
@@ -211,11 +309,11 @@ fun ColourPicker(
             val isSelected = color == selected
             Box(
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(32.dp)
                     .clip(CircleShape)
-                    .background(SaifTokens.noteColor(color))
+                    .background(SaifTokens.noteAccent(color))
                     .then(
-                        if (isSelected) Modifier.border(2.dp, SaifTokens.Accent, CircleShape)
+                        if (isSelected) Modifier.border(2.dp, SaifTokens.Text, CircleShape)
                         else Modifier.border(1.dp, SaifTokens.Border, CircleShape)
                     )
                     .clickable(
@@ -229,8 +327,8 @@ fun ColourPicker(
                     Icon(
                         imageVector = Icons.Filled.Check,
                         contentDescription = null,
-                        tint = SaifTokens.Text,
-                        modifier = Modifier.size(20.dp)
+                        tint = SaifTokens.Bg,
+                        modifier = Modifier.size(16.dp)
                     )
                 }
             }
@@ -238,7 +336,7 @@ fun ColourPicker(
     }
 }
 
-/** S08 — IconPicker: grid of the app's own icons, selected ring. */
+/** IconPicker: grid of the app's own icons, selected ring. */
 @Composable
 fun IconPicker(
     selected: String,
@@ -252,9 +350,9 @@ fun IconPicker(
                     val isSelected = icon == selected
                     Box(
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(44.dp)
                             .clip(RoundedCornerShape(10.dp))
-                            .background(SaifTokens.Surface)
+                            .background(SaifTokens.SurfaceElevated)
                             .then(
                                 if (isSelected) Modifier.border(2.dp, SaifTokens.Accent, RoundedCornerShape(10.dp))
                                 else Modifier.border(1.dp, SaifTokens.Border, RoundedCornerShape(10.dp))
@@ -279,7 +377,7 @@ fun IconPicker(
     }
 }
 
-/** S10/S03 — TransparencySlider: min 0.10 (never 0), value as percent. */
+/** TransparencySlider: min 0.10 (never 0), value as percent. */
 @Composable
 fun TransparencySlider(
     value: Float,
@@ -303,82 +401,7 @@ fun TransparencySlider(
     }
 }
 
-/** Buttons — primary / secondary / ghost / danger, md 40dp, sm/600. */
-@Composable
-fun SaifButton(
-    text: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true
-) {
-    Button(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = modifier.height(40.dp),
-        shape = RoundedCornerShape(10.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = SaifTokens.Accent,
-            contentColor = SaifTokens.OnAccent
-        )
-    ) { Text(text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
-}
-
-@Composable
-fun SaifSecondaryButton(
-    text: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    OutlinedButton(
-        onClick = onClick,
-        modifier = modifier.height(40.dp),
-        shape = RoundedCornerShape(10.dp)
-    ) { Text(text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.Text) }
-}
-
-@Composable
-fun SaifDangerButton(
-    text: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Button(
-        onClick = onClick,
-        modifier = modifier.height(40.dp),
-        shape = RoundedCornerShape(10.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = SaifTokens.Danger,
-            contentColor = SaifTokens.OnAccent
-        )
-    ) { Text(text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
-}
-
-/** SwooshGraphic — the SaifNote S motif, drawn fresh in code (not traced
- *  from the icon file): a flowing S ribbon in the brand gradient
- *  #0A2EB5 -> #00C8FF. Gradient is a highlight only, never body text. */
-@Composable
-fun SwooshGraphic(modifier: Modifier = Modifier) {
-    Canvas(modifier) {
-        val w = size.width
-        val h = size.height
-        val path = Path().apply {
-            moveTo(w * 0.12f, h * 0.88f)
-            cubicTo(w * 0.55f, h * 0.98f, w * 0.78f, h * 0.68f, w * 0.50f, h * 0.50f)
-            cubicTo(w * 0.22f, h * 0.32f, w * 0.45f, h * 0.02f, w * 0.88f, h * 0.12f)
-        }
-        drawPath(
-            path = path,
-            brush = Brush.linearGradient(
-                colors = listOf(SaifTokens.BrandGradientStart, SaifTokens.BrandGradientEnd),
-                start = Offset(0f, h),
-                end = Offset(w, 0f)
-            ),
-            style = Stroke(width = h * 0.24f, cap = StrokeCap.Round)
-        )
-    }
-}
-
-/** EmptyState — centred icon + title + body, announced once. */
+/** EmptyState — minimal: small logo, one line, one hint. No big art. */
 @Composable
 fun EmptyState(
     title: String,
@@ -388,20 +411,18 @@ fun EmptyState(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(32.dp),
+            .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // The SaifNote mark (background removed) on white. The mark itself
-        // is ~90% edge-to-edge, so it gets padding + Fit — never clipped.
         Image(
             painter = painterResource(R.drawable.logo_mark),
             contentDescription = "SaifNote logo",
             contentScale = ContentScale.Fit,
-            modifier = Modifier.size(88.dp).padding(8.dp)
+            modifier = Modifier.size(56.dp).padding(6.dp)
         )
-        Spacer(Modifier.height(16.dp))
-        Text(text = title, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.Text)
-        Spacer(Modifier.height(8.dp))
-        Text(text = body, fontSize = 14.sp, color = SaifTokens.TextMuted)
+        Spacer(Modifier.height(12.dp))
+        Text(text = title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.Text)
+        Spacer(Modifier.height(4.dp))
+        Text(text = body, fontSize = 13.sp, color = SaifTokens.TextMuted)
     }
 }
