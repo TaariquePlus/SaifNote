@@ -7,10 +7,13 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
+import android.graphics.Paint
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
@@ -24,8 +27,10 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlin.math.abs
 import androidx.compose.ui.graphics.toArgb
 import androidx.core.app.NotificationCompat
 import androidx.core.graphics.ColorUtils
@@ -50,9 +55,18 @@ import kotlinx.coroutines.launch
  * service window needs manual recomposer/lifecycle wiring, while classic
  * views are robust here. Design tokens still apply (SaifTokens colours).
  *
+ * Redesign (2026-12-04, user direction — deliberately breaks S03/S05 parity):
+ * a floating window shows ONLY minimise (—) + close (×) — no drag glyph, no
+ * footer buttons, no "+ Add" row. The title bar is the drag area
+ * (press-and-hold to move, clamped to the screen — BUG-019), a desktop-style
+ * corner grip resizes it, and double-tapping the title bar opens the full
+ * editor (the only path from a floating note to the editor). Minimising
+ * leaves a slim edge pill. The always-on menu bubble is gone: it is opt-in
+ * (default OFF) in Settings, "Floating menu bubble".
+ *
  * - showNote(id): floating window over any app, edit in place, drag to move.
- * - Minimise: window becomes a 48dp dock icon at the screen edge (S04).
- * - Menu bubble (S05): reach notes from any app, quick-create, hide/show all.
+ * - Minimise: window becomes a slim edge pill (S04).
+ * - Menu bubble (S05, opt-in): reach notes from any app, quick-create, hide/show all.
  * - Hide-all (F08): windows are removed; states stay in Room, showAll restores.
  */
 class FloatingService : Service() {
@@ -63,9 +77,35 @@ class FloatingService : Service() {
         const val ACTION_SHOW_ALL = "bd.info.saif.note.overlay.SHOW_ALL"
         const val ACTION_RESTORE = "bd.info.saif.note.overlay.RESTORE"
         const val ACTION_TOGGLE_MENU = "bd.info.saif.note.overlay.MENU"
+        const val ACTION_MENU_BUBBLE_ON = "bd.info.saif.note.overlay.MENU_BUBBLE_ON"
+        const val ACTION_MENU_BUBBLE_OFF = "bd.info.saif.note.overlay.MENU_BUBBLE_OFF"
         const val EXTRA_NOTE_ID = "note_id"
         private const val NOTIF_ID = 1001
         private const val CHANNEL_ID = "saifnote_overlay"
+        private const val PREFS_NAME = "saifnote_prefs"
+        private const val KEY_MENU_BUBBLE = "menu_bubble"
+        /** Resize limits for the corner grip, in dp. */
+        private const val MIN_WIDTH_DP = 200
+        private const val MIN_HEIGHT_DP = 160
+
+        /**
+         * Menu bubble (S05) is opt-in, default OFF (redesign 2026-12-04 — the
+         * always-on bubble annoyed the user). Stored in SharedPreferences so
+         * it survives process death; the service reads it before showing.
+         */
+        fun isMenuBubbleEnabled(context: Context): Boolean =
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_MENU_BUBBLE, false)
+
+        fun setMenuBubble(context: Context, enabled: Boolean) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_MENU_BUBBLE, enabled).apply()
+            context.startService(
+                Intent(context, FloatingService::class.java).apply {
+                    action = if (enabled) ACTION_MENU_BUBBLE_ON else ACTION_MENU_BUBBLE_OFF
+                }
+            )
+        }
 
         fun canDrawOverlays(context: Context): Boolean = Settings.canDrawOverlays(context)
 
@@ -150,6 +190,15 @@ class FloatingService : Service() {
                 scope.launch { restoreVisibleNotes() }
             }
             ACTION_TOGGLE_MENU -> toggleMenu()
+            ACTION_MENU_BUBBLE_ON -> {
+                // Only show it if a window is actually floating; the pref
+                // alone must never summon a bubble over other apps.
+                if (windows.isNotEmpty()) ensureMenuBubble()
+            }
+            ACTION_MENU_BUBBLE_OFF -> {
+                removeMenuBubble()
+                removeMenu()
+            }
         }
         return START_STICKY
     }
@@ -263,7 +312,7 @@ class FloatingService : Service() {
         val withAlpha = ColorUtils.setAlphaComponent(base, (note.transparency * 255).toInt())
         return GradientDrawable().apply {
             setColor(withAlpha)
-            cornerRadius = dp(16).toFloat()
+            cornerRadius = dp(20).toFloat()
             setStroke(dp(1), SaifTokens.Border.toArgb())
         }
     }
@@ -282,30 +331,40 @@ class FloatingService : Service() {
         ).apply { gravity = Gravity.TOP or Gravity.START }
 
     private fun createWindow(note: NoteEntity): FloatingWindow {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        // FrameLayout root: content fills it, the resize grip floats over the
+        // bottom-right corner. Soft shadow via elevation (rounded background
+        // gives the outline); the window itself is the note colour.
+        val root = FrameLayout(this).apply {
             background = noteBackground(note)
+            elevation = dp(8).toFloat()
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
         }
         val params = baseParams(dp(note.widthDp), dp(note.heightDp)).apply {
-            x = note.posX.toInt()
-            y = note.posY.toInt()
+            // Clamp the restored position too — a stale off-screen posX/posY
+            // (BUG-019) must never reopen the note where it can't be reached.
+            val (cx, cy) = clampPosition(
+                note.posX.toInt(), note.posY.toInt(), dp(note.widthDp), dp(note.heightDp)
+            )
+            x = cx
+            y = cy
         }
         val window = FloatingWindow(note.id, root, params)
 
-        // Header: drag handle, title, minimise, close.
+        // Header: ONLY the title + minimise (—) + close (×). No drag glyph,
+        // no other icons. The title text itself is the drag area.
         val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val dragHandle = TextView(this).apply {
-            text = "⠿"
-            textSize = 18f
-            setPadding(dp(4), dp(4), dp(4), dp(4))
-            contentDescription = "Move note"
-        }
         val title = TextView(this).apply {
             text = noteHeadline(note)
             textSize = 14f
             setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(SaifTokens.Text.toArgb())
+            setPadding(dp(4), dp(8), dp(4), dp(8))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val minimise = smallButton("—", "Minimise note") {
@@ -315,42 +374,83 @@ class FloatingService : Service() {
             scope.launch { repo.setState(note.id, "in_app") }
             removeWindow(note.id)
         }
-        header.addView(dragHandle)
         header.addView(title)
         header.addView(minimise)
         header.addView(close)
-        root.addView(header)
+        content.addView(header)
 
-        // Body: text editor or checklist.
+        // Body: text editor or checklist. No footer — the only way from a
+        // floating note to the full editor is double-tapping the title bar.
         if (note.type == "checklist") {
-            root.addView(buildChecklistBody(window, note))
+            content.addView(buildChecklistBody(window, note))
         } else {
-            root.addView(buildTextBody(window, note))
+            content.addView(buildTextBody(window, note))
         }
+        root.addView(content)
 
-        // Footer: full editor + hide.
-        val footer = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val fullEditor = smallButton("Full editor", "Open full editor") {
-            val intent = Intent(this, MainActivity::class.java).apply {
-                action = "bd.info.saif.note.OPEN_NOTE"
-                putExtra("note_id", note.id)
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        // Corner resize grip, desktop-window style: three diagonal lines,
+        // not a button. Drag it to resize; limits + save on release.
+        val grip = ResizeGripView(this).apply {
+            contentDescription = "Resize note"
+            layoutParams = FrameLayout.LayoutParams(
+                dp(28), dp(28), Gravity.BOTTOM or Gravity.END
+            )
+        }
+        var gripDownX = 0f
+        var gripDownY = 0f
+        var gripStartW = 0
+        var gripStartH = 0
+        grip.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    gripDownX = event.rawX
+                    gripDownY = event.rawY
+                    gripStartW = params.width
+                    gripStartH = params.height
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val metrics = resources.displayMetrics
+                    val maxW = (metrics.widthPixels - params.x)
+                        .coerceAtLeast(dp(MIN_WIDTH_DP))
+                    val maxH = (metrics.heightPixels - params.y)
+                        .coerceAtLeast(dp(MIN_HEIGHT_DP))
+                    params.width = (gripStartW + (event.rawX - gripDownX).toInt())
+                        .coerceIn(dp(MIN_WIDTH_DP), maxW)
+                    params.height = (gripStartH + (event.rawY - gripDownY).toInt())
+                        .coerceIn(dp(MIN_HEIGHT_DP), maxH)
+                    windowManager.updateViewLayout(root, params)
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    scope.launch {
+                        // Same fresh-read rule as the drag save (BUG-002):
+                        // only the size changes.
+                        val current = repo.getNote(note.id) ?: return@launch
+                        val density = resources.displayMetrics.density
+                        repo.updateNote(
+                            current.copy(
+                                widthDp = (params.width / density).toInt(),
+                                heightDp = (params.height / density).toInt()
+                            )
+                        )
+                    }
+                    true
+                }
+                else -> false
             }
-            startActivity(intent)
         }
-        val hide = smallButton("Hide", "Hide this note") {
-            scope.launch { repo.setState(note.id, "hidden") }
-            removeWindow(note.id)
-        }
-        footer.addView(fullEditor)
-        footer.addView(hide)
-        root.addView(footer)
+        root.addView(grip)
 
-        // Drag by the header; touching the header also drops keyboard focus.
+        // Drag by the header (press-and-hold anywhere on the title bar);
+        // touching the header also drops keyboard focus. A quick tap that
+        // doesn't move is a tap, not a drag — two quick taps open the editor.
         var downX = 0f
         var downY = 0f
         var startX = 0
         var startY = 0
+        var moved = false
+        var lastTapUp = 0L
         header.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
@@ -358,16 +458,29 @@ class FloatingService : Service() {
                     downY = event.rawY
                     startX = params.x
                     startY = params.y
+                    moved = false
                     makeNotFocusable(window)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    params.x = startX + (event.rawX - downX).toInt()
-                    params.y = startY + (event.rawY - downY).toInt()
+                    val dx = (event.rawX - downX).toInt()
+                    val dy = (event.rawY - downY).toInt()
+                    if (abs(dx) > dp(8) || abs(dy) > dp(8)) moved = true
+                    // BUG-019: clamp so the window can never leave the screen.
+                    val (cx, cy) = clampPosition(
+                        startX + dx, startY + dy, params.width, params.height
+                    )
+                    params.x = cx
+                    params.y = cy
                     windowManager.updateViewLayout(root, params)
                     true
                 }
                 MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastTapUp < 350) openFullEditor(note.id)
+                        lastTapUp = now
+                    }
                     scope.launch {
                         // BUG-002: `note` is the snapshot captured when the
                         // window was created — saving it would overwrite any
@@ -386,6 +499,42 @@ class FloatingService : Service() {
             }
         }
         return window
+    }
+
+    /** BUG-019: keep the whole window on screen (fully, not just a corner). */
+    private fun clampPosition(x: Int, y: Int, width: Int, height: Int): Pair<Int, Int> {
+        val metrics = resources.displayMetrics
+        val maxX = (metrics.widthPixels - width).coerceAtLeast(0)
+        val maxY = (metrics.heightPixels - height).coerceAtLeast(0)
+        return x.coerceIn(0, maxX) to y.coerceIn(0, maxY)
+    }
+
+    /** The only path from a floating note to the full editor: double-tap the title bar. */
+    private fun openFullEditor(noteId: String) {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            action = "bd.info.saif.note.OPEN_NOTE"
+            putExtra("note_id", noteId)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        startActivity(intent)
+    }
+
+    /** Desktop-style corner grip: three short diagonal lines, not a button. */
+    private class ResizeGripView(context: Context) : View(context) {
+        private val paint = Paint().apply {
+            color = AndroidColor.argb(150, 91, 100, 112)
+            strokeWidth = 5f
+            strokeCap = Paint.Cap.ROUND
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            canvas.drawLine(w * 0.45f, h * 0.95f, w * 0.95f, h * 0.45f, paint)
+            canvas.drawLine(w * 0.65f, h * 0.95f, w * 0.95f, h * 0.65f, paint)
+            canvas.drawLine(w * 0.85f, h * 0.95f, w * 0.95f, h * 0.85f, paint)
+        }
     }
 
     private fun buildTextBody(window: FloatingWindow, note: NoteEntity): View {
@@ -441,7 +590,9 @@ class FloatingService : Service() {
                 container.post { renderChecklist(container, window, note, list) }
             }
         }
-        // Rebuild when toggled/added from here; the app editor owns live sync.
+        // Rebuild when an item is ticked/edited from here. Adding items
+        // lives in the full editor only — no "+ Add" row in the floating
+        // window (redesign 2026-12-04: only minimise + close as controls).
         container.tag = rebuild
         rebuild()
         return container
@@ -489,29 +640,9 @@ class FloatingService : Service() {
             row.addView(text)
             container.addView(row)
         }
-        val addRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val addText = EditText(this).apply {
-            hint = "Add an item"
-            background = null
-            textSize = 16f
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setOnTouchListener { v, _ ->
-                makeFocusable(window)
-                v.requestFocus()
-                false
-            }
-        }
-        val addButton = smallButton("+", "Add item") {
-            val text = addText.text.toString().trim()
-            if (text.isNotEmpty()) {
-                scope.launch { repo.addChecklistItem(note.id, text) }
-                addText.setText("")
-                container.postDelayed({ (container.tag as? () -> Unit)?.invoke() }, 150)
-            }
-        }
-        addRow.addView(addText)
-        addRow.addView(addButton)
-        container.addView(addRow)
+        // No "+ Add" row here by design — adding checklist items is done in
+        // the full editor (double-tap the title bar). Ticking and editing
+        // existing items stay in the floating window.
     }
 
     // -- dock (S04) ----------------------------------------------------------
@@ -522,19 +653,22 @@ class FloatingService : Service() {
         } catch (_: IllegalArgumentException) {
         }
         val note = runBlockingNote(window.noteId) ?: return
-        val dock = TextView(this).apply {
-            text = "▣"
-            textSize = 22f
-            gravity = Gravity.CENTER
-            setTextColor(SaifTokens.Text.toArgb())
-            background = noteBackground(note)
+        // Slim, calm edge pill in the note colour — no icon, no glyph, just
+        // a tab to tap to restore (redesign 2026-12-04).
+        val dock = View(this).apply {
+            background = GradientDrawable().apply {
+                val base = SaifTokens.noteColor(note.color).toArgb()
+                setColor(ColorUtils.setAlphaComponent(base, (note.transparency * 255).toInt()))
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), SaifTokens.Border.toArgb())
+            }
             contentDescription = noteHeadline(note)
             setOnClickListener { expandWindow(window) }
         }
         val metrics = resources.displayMetrics
-        val dockParams = baseParams(dp(48), dp(48)).apply {
-            x = if (window.params.x < metrics.widthPixels / 2) 0 else metrics.widthPixels - dp(48)
-            y = window.params.y
+        val dockParams = baseParams(dp(16), dp(80)).apply {
+            x = if (window.params.x < metrics.widthPixels / 2) 0 else metrics.widthPixels - dp(16)
+            y = window.params.y.coerceIn(0, (metrics.heightPixels - dp(80)).coerceAtLeast(0))
         }
         window.docked = true
         window.dockView = dock
@@ -562,6 +696,10 @@ class FloatingService : Service() {
     // -- menu bubble + menu (S05) --------------------------------------------
 
     private fun ensureMenuBubble() {
+        // Opt-in, default OFF (redesign 2026-12-04): the always-on bubble
+        // annoyed the user. Also never show it with no windows floating.
+        if (!isMenuBubbleEnabled(this)) return
+        if (windows.isEmpty()) return
         if (menuBubble != null) return
         val bubble = TextView(this).apply {
             text = "≡"

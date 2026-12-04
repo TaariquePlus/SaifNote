@@ -56,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -158,8 +159,14 @@ fun NotesListScreen(
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(shown, key = { it.id }) { note ->
+                        // BUG-005: pass the live checklist counts so the
+                        // progress bar on the card actually renders.
+                        val counts by vm.itemCounts(note.id)
+                            .collectAsState(initial = 0 to 0)
                         NoteCard(
                             note = note,
+                            doneCount = counts.first,
+                            totalCount = counts.second,
                             onClick = { onOpenEditor(note.id) }
                         )
                     }
@@ -444,6 +451,7 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val hiddenAll by vm.hiddenAll.collectAsState()
+    var menuBubble by remember { mutableStateOf(FloatingService.isMenuBubbleEnabled(context)) }
     val overlayAllowed = remember { FloatingService.canDrawOverlays(context) }
     val alarmAllowed = remember { ReminderScheduler(context).canScheduleExactAlarms() }
     var defaultTransparency by remember { mutableStateOf(1.0f) }
@@ -478,6 +486,26 @@ fun SettingsScreen(
                     }
                 )
             }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Floating menu bubble", modifier = Modifier.weight(1f), color = SaifTokens.Text)
+                Switch(
+                    checked = menuBubble,
+                    onCheckedChange = { enabled ->
+                        menuBubble = enabled
+                        FloatingService.setMenuBubble(context, enabled)
+                    }
+                )
+            }
+            Text(
+                "Off by default — the little ≡ bubble over other apps. Turn it on only if you want quick access to your notes from anywhere.",
+                fontSize = 12.sp,
+                color = SaifTokens.TextMuted
+            )
+            Text(
+                "Tip: double-tap a floating note's title bar to open it in the full editor.",
+                fontSize = 12.sp,
+                color = SaifTokens.TextMuted
+            )
             Text(
                 text = if (overlayAllowed) "Overlay permission: on"
                 else "Overlay permission: off — floating notes can't appear until it's on.",
@@ -538,7 +566,8 @@ fun SplashScreen() {
             Image(
                 painter = painterResource(R.drawable.logo_mark),
                 contentDescription = "SaifNote logo",
-                modifier = Modifier.size(160.dp)
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.size(160.dp).padding(12.dp)
             )
             Spacer(Modifier.height(12.dp))
             SwooshGraphic(Modifier.width(200.dp).height(72.dp))
@@ -572,11 +601,13 @@ fun AboutScreen(onBack: () -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             item {
-                // The SaifNote mark (background removed) on white.
+                // The SaifNote mark (background removed) on white — padding
+                // + Fit so the near-edge-to-edge mark is never clipped.
                 Image(
                     painter = painterResource(R.drawable.logo_mark),
                     contentDescription = "SaifNote logo",
-                    modifier = Modifier.size(120.dp)
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.size(120.dp).padding(10.dp)
                 )
             }
             item {

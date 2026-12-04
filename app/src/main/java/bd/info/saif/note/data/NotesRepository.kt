@@ -2,6 +2,7 @@ package bd.info.saif.note.data
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 
 /**
  * NotesRepository — the only way screens and the overlay touch Room.
@@ -19,6 +20,10 @@ class NotesRepository(private val dao: NoteDao) {
     suspend fun getNote(id: String): NoteEntity? = dao.getNote(id)
 
     fun observeItems(noteId: String): Flow<List<ChecklistItemEntity>> = dao.observeItems(noteId)
+
+    /** BUG-005: checklist progress for the list card — (done, total). */
+    fun observeItemCounts(noteId: String): Flow<Pair<Int, Int>> =
+        dao.observeItems(noteId).map { items -> items.count { it.done } to items.size }
 
     fun observeNoteWithItems(noteId: String): Flow<NoteWithItems> = combine(
         dao.observeNotes(), dao.observeItems(noteId)

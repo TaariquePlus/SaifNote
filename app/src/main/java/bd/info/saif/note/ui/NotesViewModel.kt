@@ -31,6 +31,9 @@ class NotesViewModel(private val repo: NotesRepository) : ViewModel() {
 
     fun observeNote(id: String): Flow<NoteWithItems> = repo.observeNoteWithItems(id)
 
+    /** BUG-005: (done, total) checklist counts for a list card. */
+    fun itemCounts(noteId: String): Flow<Pair<Int, Int>> = repo.observeItemCounts(noteId)
+
     fun createNote(onCreated: (String) -> Unit) {
         viewModelScope.launch {
             val id = repo.createNote()

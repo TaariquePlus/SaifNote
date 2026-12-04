@@ -51,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -390,11 +391,13 @@ fun EmptyState(
             .padding(32.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // The SaifNote mark (background removed) on white.
+        // The SaifNote mark (background removed) on white. The mark itself
+        // is ~90% edge-to-edge, so it gets padding + Fit — never clipped.
         Image(
             painter = painterResource(R.drawable.logo_mark),
             contentDescription = "SaifNote logo",
-            modifier = Modifier.size(88.dp)
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.size(88.dp).padding(8.dp)
         )
         Spacer(Modifier.height(16.dp))
         Text(text = title, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.Text)
