@@ -51,7 +51,7 @@ object SaifPrefs {
     }
 
     fun getReaderFontSp(context: Context): Float =
-        prefs(context).getFloat(READER_FONT_SP, READER_FONT_DEFAULT_SP)
+        prefs(context).getFloat(KEY_READER_FONT_SP, READER_FONT_DEFAULT_SP)
             .coerceIn(READER_FONT_MIN_SP, READER_FONT_MAX_SP)
 
     fun setReaderFontSp(context: Context, sp: Float) {

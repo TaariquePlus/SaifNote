@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Palette
@@ -898,7 +899,7 @@ fun SettingsScreen(
             ) {
                 Text("About SaifNote", fontSize = 15.sp, color = SaifTokens.Text, modifier = Modifier.weight(1f))
                 Icon(
-                    androidx.compose.material.icons.Icons.Filled.ChevronRight,
+                    Icons.Filled.KeyboardArrowRight,
                     contentDescription = null,
                     tint = SaifTokens.TextMuted,
                     modifier = Modifier.size(24.dp)
