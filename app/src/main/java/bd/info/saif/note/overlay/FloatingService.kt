@@ -26,6 +26,7 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.compose.ui.graphics.toArgb
 import androidx.core.app.NotificationCompat
 import androidx.core.graphics.ColorUtils
 import bd.info.saif.note.MainActivity
@@ -436,7 +437,7 @@ class FloatingService : Service() {
         }
         val rebuild: () -> Unit = {
             scope.launch {
-                val list = kotlinx.coroutines.flow.first(repo.observeItems(note.id))
+                val list = repo.observeItems(note.id).first()
                 container.post { renderChecklist(container, window, note, list) }
             }
         }
@@ -618,7 +619,7 @@ class FloatingService : Service() {
         menuWindowParams = params
         windowManager.addView(menu, params)
         scope.launch {
-            val notes = kotlinx.coroutines.flow.first(repo.observeNotes())
+            val notes = repo.observeNotes().first()
             menu.post {
                 menu.removeAllViews()
                 if (notes.isEmpty()) {

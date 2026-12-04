@@ -11,6 +11,7 @@ import android.widget.RemoteViewsService
 import bd.info.saif.note.MainActivity
 import bd.info.saif.note.R
 import bd.info.saif.note.data.AppDatabase
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -99,9 +100,7 @@ private class WidgetViewsFactory(
 
     override fun onDataSetChanged() {
         notes = runBlocking {
-            kotlinx.coroutines.flow.first(
-                bd.info.saif.note.data.AppDatabase.get(context).noteDao().observeNotes()
-            )
+            bd.info.saif.note.data.AppDatabase.get(context).noteDao().observeNotes().first()
         }
     }
 
