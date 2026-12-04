@@ -16,11 +16,18 @@ android {
         versionCode = 1
         versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // Only English strings ship (no values-xx resource folders exist),
+        // so drop other locales' library resources.
+        resConfigs("en")
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // Release (2026-12-05): R8 minification + resource shrinking.
+            // Unsigned from CI — the parent agent signs the APK afterwards
+            // with the user's keystore; no signing config lives in the repo.
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -45,6 +52,14 @@ android {
 }
 
 dependencies {
+    // Removed 2026-12-05 (release audit — verified unused by import grep):
+    //  ui-tooling-preview (no @Preview anywhere), lifecycle-viewmodel-compose
+    //  (no viewModel() compose call; the VM is created via activity
+    //  viewModels()), lifecycle-runtime-compose (no
+    //  collectAsStateWithLifecycle; collectAsState comes from
+    //  androidx.compose.runtime). material-icons-extended is KEPT: icons such
+    //  as Alarm, Checklist, ContentCopy and PictureInPictureAlt are only in
+    //  the extended set; R8 strips the unused icon classes anyway.
     val composeBom = platform("androidx.compose:compose-bom:2024.09.00")
     implementation(composeBom)
     androidTestImplementation(composeBom)
@@ -53,11 +68,8 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
-    implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.5")
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.5")
     implementation("androidx.navigation:navigation-compose:2.7.7")
 
     val roomVersion = "2.6.1"

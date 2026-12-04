@@ -2,5 +2,4 @@
 <resources>
     <string name="app_name">SaifNote</string>
     <string name="widget_name">SaifNote</string>
-    <string name="app_tagline">Notes that follow you.</string>
 </resources>
