@@ -577,18 +577,22 @@ class FloatingService : Service() {
         // is NOT focusable the rest of the time and normal volume/back
         // behaviour is untouched. The handler itself lives here.
         root.onVolumeKey = { keyCode ->
-            val scroll = window.readerScroll ?: return@onVolumeKey false
-            val step = (scroll.height * 0.85).toInt().coerceAtLeast(1)
-            when (keyCode) {
-                KeyEvent.KEYCODE_VOLUME_UP -> {
-                    scroll.smoothScrollBy(0, -step)
-                    true
+            val scroll = window.readerScroll
+            if (scroll == null) {
+                false
+            } else {
+                val step = (scroll.height * 0.85).toInt().coerceAtLeast(1)
+                when (keyCode) {
+                    KeyEvent.KEYCODE_VOLUME_UP -> {
+                        scroll.smoothScrollBy(0, -step)
+                        true
+                    }
+                    KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                        scroll.smoothScrollBy(0, step)
+                        true
+                    }
+                    else -> false
                 }
-                KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                    scroll.smoothScrollBy(0, step)
-                    true
-                }
-                else -> false
             }
         }
         // Reader defaults up front — the gear panel (built below) shows them.
@@ -1020,7 +1024,9 @@ class FloatingService : Service() {
         val text = window.readerText ?: return
         if ((text.height - scroll.height) <= 0) return
         val view = TextView(this).apply {
-            text = "3"
+            // Explicit receiver: plain `text = ...` would resolve to the
+            // outer local `val text` (the reader TextView), not this view.
+            this.text = "3"
             textSize = 72f
             setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(0xFFFFFFFF.toInt())
