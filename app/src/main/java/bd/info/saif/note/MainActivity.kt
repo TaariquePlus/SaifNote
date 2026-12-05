@@ -1,11 +1,15 @@
 package bd.info.saif.note
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
@@ -15,6 +19,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import bd.info.saif.note.data.SaifPrefs
@@ -52,14 +57,44 @@ class MainActivity : ComponentActivity() {
         object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                NotesViewModel(app.repository) as T
+                NotesViewModel(app.repository, applicationContext) as T
         }
     }
 
     private var navController: NavHostController? = null
 
+    /**
+     * BUG-013: the note the user tried to float while the overlay
+     * permission was off. Remembered so the float can be retried the
+     * moment the permission is granted and the app resumes — the user
+     * used to have to tap "Float" again, with nothing telling them to.
+     */
+    private var pendingFloatNoteId: String? = null
+
+    /**
+     * BUG-008: Android 13+ needs a runtime grant for notifications, or
+     * reminder notifications silently never appear. Asked once, on first
+     * launch — never nagged again after a denial (SaifPrefs flag). The
+     * Settings screen also shows the state with a path to system settings.
+     */
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* result is reflected in Settings; nothing to do here */ }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                this, Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED &&
+            !SaifPrefs.isNotificationPermissionAsked(this)
+        ) {
+            SaifPrefs.setNotificationPermissionAsked(this)
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        // BUG-007 safety net: fire reminders missed for any reason while
+        // the app was not running (not just across a reboot).
+        viewModel.fireDueReminders()
         setContent {
             val context = LocalContext.current
             // v4: the default theme is SYSTEM — the app always follows the
@@ -98,6 +133,17 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         // Widgets refresh instantly after any note change (recon v3.56).
         SaifNoteWidget.refreshAll(this)
+        // BUG-013: the user granted the overlay permission in system
+        // Settings — float the note they were trying to float. If it is
+        // still denied, the pending id stays for the next resume; nothing
+        // re-opens Settings unprompted.
+        pendingFloatNoteId?.let { id ->
+            if (FloatingService.canDrawOverlays(this)) {
+                pendingFloatNoteId = null
+                viewModel.setState(id, "floating")
+                FloatingService.showNote(this, id)
+            }
+        }
         // BUG-001: also restore here — if the service died while the app
         // was backgrounded, onCreate does not run again on return.
         restoreFloatingNotesIfAllowed()
@@ -138,6 +184,8 @@ class MainActivity : ComponentActivity() {
     /** Float a note (S03): needs the overlay permission first (F01 edge). */
     private fun floatNote(note: bd.info.saif.note.data.NoteEntity) {
         if (!FloatingService.canDrawOverlays(this)) {
+            // BUG-013: remember the pending float instead of dropping it.
+            pendingFloatNoteId = note.id
             startActivity(
                 Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
                     data = Uri.parse("package:$packageName")

@@ -1,33 +1,13 @@
 package bd.info.saif.note.data
 
 /**
- * Seed data — 3 sample notes on first launch, fresh copy, nothing from the
- * original app: one text note, one checklist, one scheduled note.
- * Only called when the database is empty (checked by the caller).
+ * BUG-012 / BUG-004: the seed data (3 sample notes, one with a reminder)
+ * is deleted. A fresh install used to seed whenever the DB was empty, so
+ * the empty state was never reachable — and the seeded reminder was a
+ * Room row only, with no AlarmManager alarm, so it could never fire.
+ * A fresh install now shows the empty state, and no code path creates a
+ * reminder without an alarm anymore.
  */
-object SeedData {
-    suspend fun seedIfEmpty(repo: NotesRepository) {
-        repo.createNote(
-            body = "Welcome to SaifNote.\n\nWrite a note, float it over any app, and it stays with you.",
-            type = "text", color = "yellow", icon = "note"
-        )
-
-        val listId = repo.createNote(
-            body = "Groceries",
-            type = "checklist", color = "green", icon = "cart"
-        )
-        repo.addChecklistItem(listId, "Rice")
-        repo.addChecklistItem(listId, "Eggs")
-        repo.addChecklistItem(listId, "Tea")
-
-        val remindId = repo.createNote(
-            body = "Call the bank before lunch.",
-            type = "text", color = "blue", icon = "alarm"
-        )
-        // Scheduled one hour from first launch; the user can change or cancel it.
-        repo.setReminder(remindId, System.currentTimeMillis() + 60 * 60 * 1000)
-    }
-}
 
 /**
  * SyncStub — Phase 3 sync, not built yet. Same signatures the real sync will

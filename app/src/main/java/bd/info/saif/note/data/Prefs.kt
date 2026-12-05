@@ -22,6 +22,8 @@ object SaifPrefs {
     private const val KEY_READER_DIM = "reader_dim"
     private const val KEY_IDLE_DIM = "idle_dim"
     private const val KEY_SCROLL_PREFIX = "scroll_"
+    private const val KEY_HIDDEN_ALL = "hidden_all"
+    private const val KEY_NOTIFICATION_ASKED = "notification_asked"
     const val KEY_MENU_BUBBLE = "menu_bubble"
 
     const val THEME_DARK = "dark"
@@ -118,6 +120,28 @@ object SaifPrefs {
 
     fun setIdleDimEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_IDLE_DIM, enabled).apply()
+    }
+
+    /**
+     * BUG-018: hide-all has ONE source of truth — this persisted pref.
+     * The old code kept two in-memory flags (ViewModel + service) that
+     * disagreed and both reset on process death. The ViewModel and the
+     * service both read/write this pref now.
+     */
+    fun isHiddenAll(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_HIDDEN_ALL, false)
+
+    fun setHiddenAll(context: Context, hidden: Boolean) {
+        prefs(context).edit().putBoolean(KEY_HIDDEN_ALL, hidden).apply()
+    }
+
+    /** BUG-008: the notification permission is asked once, on first
+     *  launch — never nagged again after a denial. */
+    fun isNotificationPermissionAsked(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_NOTIFICATION_ASKED, false)
+
+    fun setNotificationPermissionAsked(context: Context) {
+        prefs(context).edit().putBoolean(KEY_NOTIFICATION_ASKED, true).apply()
     }
 
     /** Per-note scroll position as a fraction 0..1 of the readable text

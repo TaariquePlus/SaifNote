@@ -13,6 +13,27 @@ import kotlinx.coroutines.flow.map
  */
 class NotesRepository(private val dao: NoteDao) {
 
+    companion object {
+        /** BUG-016: the only legal values for the schema.sql CHECKs. */
+        val VALID_TYPES = setOf("text", "checklist")
+        val VALID_STATES = setOf("floating", "docked", "hidden", "in_app")
+    }
+
+    /**
+     * BUG-016: Room annotations cannot express the schema.sql CHECKs
+     * (state/type/transparency), so they are enforced here — the single
+     * choke point every write passes through. Bad values are coerced to
+     * the safe default, never thrown: a corrupt row must not crash the app.
+     */
+    private fun sanitize(note: NoteEntity): NoteEntity {
+        val type = if (note.type in VALID_TYPES) note.type else "text"
+        val state = if (note.state in VALID_STATES) note.state else "in_app"
+        val transparency = note.transparency.coerceIn(0.10f, 1.0f)
+        return if (type == note.type && state == note.state &&
+            transparency == note.transparency
+        ) note else note.copy(type = type, state = state, transparency = transparency)
+    }
+
     fun observeNotes(): Flow<List<NoteEntity>> = dao.observeNotes()
 
     fun searchNotes(query: String): Flow<List<NoteEntity>> =
@@ -38,45 +59,87 @@ class NotesRepository(private val dao: NoteDao) {
         body: String = "",
         type: String = "text",
         color: String = "yellow",
-        icon: String = "note"
+        icon: String = "note",
+        // BUG-006: new notes use the Settings default transparency.
+        transparency: Float = 1.0f
     ): String {
-        val z = (dao.maxZOrder() ?: 0) + 1
-        val note = NoteEntity(bodyText = body, type = type, color = color, icon = icon, zOrder = z)
-        dao.insertNote(note)
-        return note.id
+        // BUG-016: z-order is assigned inside the DAO transaction, so two
+        // concurrent creates can no longer read the same maxZOrder().
+        val note = sanitize(
+            NoteEntity(bodyText = body, type = type, color = color, icon = icon,
+                transparency = transparency)
+        )
+        return dao.insertNoteAssigningZOrder(note).id
     }
 
     suspend fun updateNote(note: NoteEntity) {
-        dao.updateNote(note.copy(updatedAt = System.currentTimeMillis()))
+        dao.updateNote(sanitize(note).copy(updatedAt = System.currentTimeMillis()))
     }
 
     suspend fun setState(id: String, state: String) {
+        // BUG-016: an illegal state is ignored, not written.
+        if (state !in VALID_STATES) return
         val note = dao.getNote(id) ?: return
         updateNote(note.copy(state = state))
     }
 
     /** Move a note to the front; docked notes keep their order (recon v3.56). */
     suspend fun bringToFront(id: String) {
-        val note = dao.getNote(id) ?: return
-        val z = (dao.maxZOrder() ?: 0) + 1
-        updateNote(note.copy(zOrder = z, state = "floating"))
+        // BUG-016: transactional — same maxZOrder race as createNote.
+        dao.bringToFrontTx(id)
     }
 
     suspend fun deleteNote(id: String) = dao.softDeleteNote(id)
+
+    /**
+     * BUG-012: backing out of an untouched note leaves no note behind.
+     * Deletes the note only if it is truly empty — no body text, no
+     * checklist items, no pending reminder. Returns true if deleted.
+     * Callers must save dirty edits FIRST, or a just-typed note would
+     * look empty in Room (autosave is debounced 500ms).
+     */
+    suspend fun deleteNoteIfEmpty(id: String): Boolean {
+        val note = dao.getNote(id) ?: return false
+        if (note.bodyText.isNotBlank()) return false
+        if (dao.getItemCount(id) > 0) return false
+        if (dao.getPendingReminder(id) != null) return false
+        dao.softDeleteNote(id)
+        return true
+    }
+
+    // -- BUG-011: real type conversion (lines <-> items) --------------------
+    /** Text -> checklist: the body's non-blank lines become the items. */
+    suspend fun convertToChecklist(noteId: String, body: String) {
+        val items = body.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .mapIndexed { i, line ->
+                ChecklistItemEntity(noteId = noteId, text = line, sortOrder = i)
+            }.toList()
+        dao.convertToChecklist(noteId, items)
+    }
+
+    /** Checklist -> text: the items become the body's lines. The items
+     *  stay in the DB; switching back regenerates them from the edited
+     *  text. (Done states do not survive a round trip — documented.) */
+    suspend fun convertToText(noteId: String, items: List<ChecklistItemEntity>) {
+        dao.convertToText(noteId, items.joinToString("\n") { it.text })
+    }
 
     /** v4: duplicate a note (editor overflow) — new id, same text/type/
      *  colour/icon/transparency, checklist items copied with new ids.
      *  Takes the in-memory note so unsaved editor edits are included. */
     suspend fun duplicateNote(note: NoteEntity, items: List<ChecklistItemEntity>): String {
-        val z = (dao.maxZOrder() ?: 0) + 1
         val now = System.currentTimeMillis()
-        val copy = note.copy(
-            id = UUID.randomUUID().toString(),
-            zOrder = z,
-            createdAt = now,
-            updatedAt = now
+        val copy = sanitize(
+            note.copy(
+                id = UUID.randomUUID().toString(),
+                createdAt = now,
+                updatedAt = now
+            )
         )
-        dao.insertNote(copy)
+        // BUG-016: z-order assigned inside the DAO transaction.
+        dao.insertNoteAssigningZOrder(copy)
         items.forEach {
             dao.insertItem(
                 it.copy(id = UUID.randomUUID().toString(), noteId = copy.id)

@@ -4,8 +4,10 @@ import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -94,6 +96,7 @@ import bd.info.saif.note.design.formatTime
 import bd.info.saif.note.design.headline
 import bd.info.saif.note.overlay.FloatingService
 import bd.info.saif.note.reminders.ReminderScheduler
+import bd.info.saif.note.reminders.hasNotificationPermission
 import bd.info.saif.note.ui.NotesViewModel
 import java.util.Calendar
 import kotlinx.coroutines.launch
@@ -475,14 +478,29 @@ fun NoteEditorScreen(
     var showOverflow by remember { mutableStateOf(false) }
     var newItemText by remember { mutableStateOf("") }
 
-    LaunchedEffect(note.bodyText, note.type, note.color, note.icon, note.transparency) {
-        if (body.isEmpty() && note.bodyText.isNotEmpty()) body = note.bodyText
+    // BUG-017: the editor only saves when something actually changed.
+    // The old autosave re-stamped updatedAt 500ms after every open, so
+    // merely reading a note bumped it to the top of the list. And the
+    // body is synced from Room ONCE when the note loads — a later Room
+    // emission must not resurrect text the user just cleared (T02).
+    var syncedBody by remember(noteId) { mutableStateOf(false) }
+    LaunchedEffect(note.type, note.color, note.icon, note.transparency) {
         type = note.type; color = note.color; icon = note.icon; transparency = note.transparency
     }
+    LaunchedEffect(note.bodyText) {
+        if (!syncedBody && note.bodyText.isNotEmpty()) {
+            body = note.bodyText
+            syncedBody = true
+        }
+    }
+    val dirty = body != note.bodyText || type != note.type || color != note.color ||
+        icon != note.icon || transparency != note.transparency
     // Autosave, debounced 500ms — no save button to miss.
     LaunchedEffect(body, type, color, icon, transparency) {
         kotlinx.coroutines.delay(500)
-        vm.saveNote(note.copy(bodyText = body, type = type, color = color, icon = icon, transparency = transparency))
+        if (dirty) {
+            vm.saveNote(note.copy(bodyText = body, type = type, color = color, icon = icon, transparency = transparency))
+        }
     }
 
     val doneCount = withItems.items.count { it.done }
@@ -494,11 +512,41 @@ fun NoteEditorScreen(
         icon = icon, transparency = transparency
     )
 
+    // BUG-012: backing out saves dirty edits first — a just-typed note
+    // would still look empty in Room (autosave is debounced 500ms) and
+    // be wrongly deleted — then deletes the note if it is truly empty,
+    // so no "Empty note" cards are left behind. Covers the top-bar back
+    // AND the system back button (BackHandler).
+    fun goBack() {
+        scope.launch {
+            if (dirty) vm.saveNoteNow(currentNote())
+            vm.deleteNoteIfEmpty(noteId)
+            onBack()
+        }
+    }
+    BackHandler(onBack = ::goBack)
+
+    // BUG-011: switching type converts the content — the body's lines
+    // become items (text -> checklist) and the items become the body's
+    // lines (checklist -> text) — instead of only flipping a flag and
+    // hiding the text. (Done states do not survive a round trip.)
+    fun toggleType() {
+        if (type == "checklist") {
+            val lines = withItems.items.joinToString("\n") { it.text }
+            vm.convertToText(noteId, withItems.items)
+            body = lines
+            type = "text"
+        } else {
+            vm.convertToChecklist(noteId, body)
+            type = "checklist"
+        }
+    }
+
     Scaffold(
         topBar = {
             AppTopBar(
                 title = title,
-                onBack = onBack,
+                onBack = ::goBack,
                 actions = {
                     if (!fullscreen) {
                         SmallIconButton(
@@ -557,7 +605,7 @@ fun NoteEditorScreen(
                                     Text(if (type == "checklist") "Switch to text" else "Make checklist")
                                 },
                                 onClick = {
-                                    type = if (type == "checklist") "text" else "checklist"
+                                    toggleType()
                                     showOverflow = false
                                 }
                             )
@@ -708,7 +756,7 @@ fun NoteEditorScreen(
                     SmallIconButton(
                         icon = Icons.Filled.Checklist,
                         description = if (type == "checklist") "Switch to text" else "Make checklist",
-                        onClick = { type = if (type == "checklist") "text" else "checklist" },
+                        onClick = { toggleType() },
                         tint = if (type == "checklist") SaifTokens.Accent else SaifTokens.Text
                     )
                     SmallIconButton(
@@ -970,12 +1018,44 @@ fun SettingsScreen(
                     )
                 }) { Text("Turn on overlay permission", color = SaifTokens.Accent, fontSize = 14.sp) }
             }
+            // BUG-008: show the notification permission state and a path
+            // to grant it — without it, reminder notifications silently
+            // never appear on Android 13+.
+            val notificationsAllowed = remember { hasNotificationPermission(context) }
+            Text(
+                text = if (notificationsAllowed) "Notifications: on — reminders can alert you."
+                else "Notifications: off — reminders float the note but can't alert you.",
+                fontSize = 14.sp,
+                color = SaifTokens.TextMuted
+            )
+            if (!notificationsAllowed) {
+                TextButton(onClick = {
+                    context.startActivity(
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                        }
+                    )
+                }) { Text("Turn on notifications", color = SaifTokens.Accent, fontSize = 14.sp) }
+            }
             Text(
                 text = if (alarmAllowed) "Exact alarms: on — reminders appear on time."
                 else "Exact alarms: off — reminders may be late.",
                 fontSize = 14.sp,
                 color = SaifTokens.TextMuted
             )
+            if (!alarmAllowed) {
+                TextButton(onClick = {
+                    // BUG-009: in-app path to grant exact alarms, instead
+                    // of sending the user to find the toggle unaided.
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        context.startActivity(
+                            Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                data = Uri.parse("package:${context.packageName}")
+                            }
+                        )
+                    }
+                }) { Text("Turn on exact alarms", color = SaifTokens.Accent, fontSize = 14.sp) }
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier

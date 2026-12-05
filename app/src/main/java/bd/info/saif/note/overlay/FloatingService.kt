@@ -44,6 +44,7 @@ import bd.info.saif.note.data.NoteEntity
 import bd.info.saif.note.data.NotesRepository
 import bd.info.saif.note.data.SaifPrefs
 import bd.info.saif.note.design.SaifTokens
+import bd.info.saif.note.widget.SaifNoteWidget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -161,7 +162,16 @@ class FloatingService : Service() {
     private var menuBubbleParams: WindowManager.LayoutParams? = null
     private var menuWindow: View? = null
     private var menuWindowParams: WindowManager.LayoutParams? = null
-    private var hiddenAll = false
+
+    /**
+     * BUG-018: hide-all has ONE source of truth — SaifPrefs (persisted).
+     * The service used to keep its own in-memory `hiddenAll` flag that
+     * disagreed with the ViewModel's and reset on process death.
+     */
+    private fun isHiddenAll(): Boolean = SaifPrefs.isHiddenAll(this)
+
+    /** BUG-010: refresh the home-screen widget after overlay writes. */
+    private fun refreshWidget() = SaifNoteWidget.refreshAll(this)
 
     private data class FloatingWindow(
         val noteId: String,
@@ -233,15 +243,16 @@ class FloatingService : Service() {
                 scope.launch { addOrBringToFront(id) }
             }
             ACTION_HIDE_ALL -> {
-                hiddenAll = true
+                // BUG-018: the persisted pref is the single source of truth.
+                SaifPrefs.setHiddenAll(this, true)
                 removeAllWindows()
             }
             ACTION_SHOW_ALL -> {
-                hiddenAll = false
+                SaifPrefs.setHiddenAll(this, false)
                 scope.launch { restoreVisibleNotes() }
             }
             ACTION_RESTORE -> {
-                // BUG-001: restoreVisibleNotes() itself guards hiddenAll and
+                // BUG-001: restoreVisibleNotes() itself guards hide-all and
                 // the overlay permission, so this never undoes a hide-all.
                 scope.launch { restoreVisibleNotes() }
             }
@@ -289,10 +300,12 @@ class FloatingService : Service() {
             }
             windowManager.addView(existing.root, existing.params)
             repo.bringToFront(noteId)
+            refreshWidget()
             return
         }
-        if (hiddenAll) {
+        if (isHiddenAll()) {
             repo.setState(noteId, "floating")
+            refreshWidget()
             return
         }
         val note = repo.getNote(noteId) ?: return
@@ -300,6 +313,7 @@ class FloatingService : Service() {
         windows[noteId] = window
         windowManager.addView(window.root, window.params)
         repo.setState(noteId, "floating")
+        refreshWidget()
         ensureMenuBubble()
     }
 
@@ -307,7 +321,7 @@ class FloatingService : Service() {
         // BUG-001: never restore while the user has hidden all notes, and
         // never try to add overlay windows without the permission (addView
         // would throw). Both guards also protect the ACTION_RESTORE path.
-        if (hiddenAll) return
+        if (isHiddenAll()) return
         if (!canDrawOverlays(this)) return
         repo.getVisibleNotes().forEach { note ->
             if (!windows.containsKey(note.id)) {
@@ -466,7 +480,10 @@ class FloatingService : Service() {
             dockWindow(window)
         }
         val close = smallButton("×", "Close note") {
-            scope.launch { repo.setState(note.id, "in_app") }
+            scope.launch {
+                repo.setState(note.id, "in_app")
+                refreshWidget()
+            }
             removeWindow(note.id)
         }
         header.addView(dragArea)
@@ -551,6 +568,7 @@ class FloatingService : Service() {
                                 heightDp = (params.height / density).toInt()
                             )
                         )
+                        refreshWidget()
                     }
                     true
                 }
@@ -609,6 +627,7 @@ class FloatingService : Service() {
                         repo.updateNote(
                             current.copy(posX = params.x.toFloat(), posY = params.y.toFloat())
                         )
+                        refreshWidget()
                     }
                     true
                 }
@@ -1175,6 +1194,7 @@ class FloatingService : Service() {
         scope.launch {
             val current = repo.getNote(window.noteId) ?: return@launch
             repo.updateNote(current.copy(color = window.noteColor))
+            refreshWidget()
         }
     }
 
@@ -1182,6 +1202,7 @@ class FloatingService : Service() {
         scope.launch {
             val current = repo.getNote(window.noteId) ?: return@launch
             repo.updateNote(current.copy(transparency = window.noteTransparency))
+            refreshWidget()
         }
     }
 
@@ -1219,7 +1240,10 @@ class FloatingService : Service() {
                 isChecked = item.done
                 contentDescription = "Tick off: ${item.text}"
                 setOnCheckedChangeListener { _, _ ->
-                    scope.launch { repo.toggleItem(item) }
+                    scope.launch {
+                        repo.toggleItem(item)
+                        refreshWidget()
+                    }
                     container.postDelayed({ (container.tag as? () -> Unit)?.invoke() }, 150)
                 }
             }
@@ -1240,7 +1264,10 @@ class FloatingService : Service() {
                 // steals focus mid-typing.
                 setOnFocusChangeListener { _, hasFocus ->
                     if (!hasFocus) {
-                        scope.launch { repo.updateItemText(item, text.toString()) }
+                        scope.launch {
+                            repo.updateItemText(item, text.toString())
+                            refreshWidget()
+                        }
                     }
                 }
             }
@@ -1284,7 +1311,10 @@ class FloatingService : Service() {
         window.dockView = dock
         window.dockParams = dockParams
         windowManager.addView(dock, dockParams)
-        scope.launch { repo.setState(window.noteId, "docked") }
+        scope.launch {
+            repo.setState(window.noteId, "docked")
+            refreshWidget()
+        }
     }
 
     private fun expandWindow(window: FloatingWindow) {
@@ -1300,7 +1330,10 @@ class FloatingService : Service() {
         // v4: the ScrollView kept its scrollY while docked; restart the
         // idle-dim clock for the restored window.
         resetIdleTimer(window)
-        scope.launch { repo.bringToFront(window.noteId) }
+        scope.launch {
+            repo.bringToFront(window.noteId)
+            refreshWidget()
+        }
     }
 
     private fun runBlockingNote(noteId: String): NoteEntity? =
@@ -1395,13 +1428,17 @@ class FloatingService : Service() {
                 menu.addView(menuItem("New note") {
                     removeMenu()
                     scope.launch {
-                        val id = repo.createNote()
+                        // BUG-006: new notes use the default transparency.
+                        val id = repo.createNote(
+                            transparency = SaifPrefs.getDefaultTransparency(this@FloatingService)
+                        )
                         addOrBringToFront(id)
                     }
                 })
                 menu.addView(menuItem("Hide all notes") {
                     removeMenu()
-                    hiddenAll = true
+                    // BUG-018: the persisted pref is the single source.
+                    SaifPrefs.setHiddenAll(this@FloatingService, true)
                     removeAllWindows()
                 })
                 menu.addView(menuItem("Open SaifNote") {
