@@ -13,8 +13,9 @@ android {
         applicationId = "bd.info.saif.note"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        // v5 (2026-12-06): advanced features + floating Dark/White themes.
+        versionCode = 2
+        versionName = "1.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Only English strings ship (no values-xx resource folders exist),
         // so drop other locales' library resources.

@@ -8,6 +8,8 @@ import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -40,6 +42,7 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.List
@@ -51,6 +54,7 @@ import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -99,7 +103,9 @@ import bd.info.saif.note.reminders.ReminderScheduler
 import bd.info.saif.note.reminders.hasNotificationPermission
 import bd.info.saif.note.ui.NotesViewModel
 import java.util.Calendar
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class SortOrder { NEWEST, OLDEST, TITLE }
 private enum class ViewMode { LIST, GRID }
@@ -852,6 +858,57 @@ fun SettingsScreen(
     var defaultTransparency by remember { mutableStateOf(SaifPrefs.getDefaultTransparency(context)) }
     val overlayAllowed = remember { FloatingService.canDrawOverlays(context) }
     val alarmAllowed = remember { ReminderScheduler(context).canScheduleExactAlarms() }
+    // v5: reader font + line spacing defaults, backup export/import.
+    var readerFont by remember { mutableStateOf(SaifPrefs.getReaderFont(context)) }
+    var readerSpacing by remember { mutableStateOf(SaifPrefs.getLineSpacing(context)) }
+    val scope = rememberCoroutineScope()
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    val text = vm.exportBackup()
+                    context.contentResolver.openOutputStream(uri)?.use {
+                        it.write(text.toByteArray(Charsets.UTF_8))
+                    }
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(context, "Backup exported", Toast.LENGTH_SHORT).show()
+                    }
+                }.onFailure {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(context, "Export failed", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    val content = context.contentResolver.openInputStream(uri)
+                        ?.bufferedReader()?.use { it.readText() } ?: ""
+                    val fileName = uri.lastPathSegment
+                        ?.substringAfterLast(":")?.substringAfterLast("/") ?: "backup.txt"
+                    val count = vm.importBackup(content, fileName)
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            context,
+                            if (count > 0) "Imported $count texts" else "Nothing to import",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }.onFailure {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(context, "Import failed", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
 
     val uriHandler = LocalUriHandler.current
     Scaffold(
@@ -962,8 +1019,73 @@ fun SettingsScreen(
                     }
                 }
             }
+            // v5: reader font + line spacing defaults (same chips as speed).
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Font", fontSize = 15.sp, color = SaifTokens.Text, modifier = Modifier.weight(1f))
+                for (i in 0..2) {
+                    val selected = readerFont == i
+                    Box(
+                        Modifier
+                            .padding(horizontal = 2.dp)
+                            .border(
+                                1.dp,
+                                if (selected) SaifTokens.Accent else SaifTokens.Border,
+                                RoundedCornerShape(8.dp)
+                            )
+                            .background(
+                                if (selected) SaifTokens.Accent.copy(alpha = 0.15f)
+                                else androidx.compose.ui.graphics.Color.Transparent,
+                                RoundedCornerShape(8.dp)
+                            )
+                            .clickable {
+                                readerFont = i
+                                SaifPrefs.setReaderFont(context, i)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            SaifPrefs.READER_FONT_LABELS[i],
+                            fontSize = 13.sp,
+                            color = if (selected) SaifTokens.Accent else SaifTokens.TextMuted
+                        )
+                    }
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Line spacing", fontSize = 15.sp, color = SaifTokens.Text, modifier = Modifier.weight(1f))
+                for (i in 0..2) {
+                    val selected = readerSpacing == i
+                    Box(
+                        Modifier
+                            .padding(horizontal = 2.dp)
+                            .border(
+                                1.dp,
+                                if (selected) SaifTokens.Accent else SaifTokens.Border,
+                                RoundedCornerShape(8.dp)
+                            )
+                            .background(
+                                if (selected) SaifTokens.Accent.copy(alpha = 0.15f)
+                                else androidx.compose.ui.graphics.Color.Transparent,
+                                RoundedCornerShape(8.dp)
+                            )
+                            .clickable {
+                                readerSpacing = i
+                                SaifPrefs.setLineSpacing(context, i)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            SaifPrefs.LINE_SPACING_LABELS[i],
+                            fontSize = 13.sp,
+                            color = if (selected) SaifTokens.Accent else SaifTokens.TextMuted
+                        )
+                    }
+                }
+            }
             Text(
-                "Tip: in the floating reader, tap the text to show the controls — play, speed, text size. The gear in the window's top strip opens all reader settings — colour, transparency, dim. Touching the text pauses auto-scroll.",
+                "Tip: in the floating reader, tap the text to show the controls — play, speed, text size. The gear in the window's top strip opens all reader settings — theme (Dark / White), accent colour, transparency, font, spacing, mirror, focus, volume-key scrolling. Touching the text pauses auto-scroll.",
                 fontSize = 12.sp,
                 color = SaifTokens.TextMuted
             )
@@ -1056,6 +1178,65 @@ fun SettingsScreen(
                     }
                 }) { Text("Turn on exact alarms", color = SaifTokens.Accent, fontSize = 14.sp) }
             }
+            // v5: backup export/import — one readable .txt file for all texts.
+            Text("Backup", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.TextMuted)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { exportLauncher.launch("saifnote-backup.txt") }
+                    .padding(vertical = 8.dp)
+            ) {
+                Icon(
+                    Icons.Filled.Download,
+                    contentDescription = null,
+                    tint = SaifTokens.TextMuted,
+                    modifier = Modifier.size(24.dp)
+                )
+                Text(
+                    "Export all texts",
+                    fontSize = 15.sp,
+                    color = SaifTokens.Text,
+                    modifier = Modifier.weight(1f).padding(start = 12.dp)
+                )
+                Icon(
+                    Icons.Filled.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = SaifTokens.TextMuted,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { importLauncher.launch(arrayOf("text/plain")) }
+                    .padding(vertical = 8.dp)
+            ) {
+                Icon(
+                    Icons.Filled.Upload,
+                    contentDescription = null,
+                    tint = SaifTokens.TextMuted,
+                    modifier = Modifier.size(24.dp)
+                )
+                Text(
+                    "Import texts",
+                    fontSize = 15.sp,
+                    color = SaifTokens.Text,
+                    modifier = Modifier.weight(1f).padding(start = 12.dp)
+                )
+                Icon(
+                    Icons.Filled.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = SaifTokens.TextMuted,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+            Text(
+                "Export saves every text to one readable .txt file; import reads it — or any .txt file — back in.",
+                fontSize = 12.sp,
+                color = SaifTokens.TextMuted
+            )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -1091,7 +1272,7 @@ fun SettingsScreen(
                 )
             }
             Text(
-                text = "SaifNote 1.0.0 • bd.info.saif.note",
+                text = "SaifNote 1.1.0 • bd.info.saif.note",
                 fontSize = 12.sp,
                 color = SaifTokens.TextMuted
             )
@@ -1204,7 +1385,7 @@ fun AboutScreen(onBack: () -> Unit) {
             }
             item {
                 Text(
-                    "SaifNote 1.0.0 • bd.info.saif.note • Android 8.0+",
+                    "SaifNote 1.1.0 • bd.info.saif.note • Android 8.0+",
                     fontSize = 12.sp,
                     color = SaifTokens.TextMuted
                 )

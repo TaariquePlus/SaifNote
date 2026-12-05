@@ -3,6 +3,7 @@ package bd.info.saif.note.data
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 /**
@@ -42,6 +43,14 @@ class NotesRepository(private val dao: NoteDao) {
     suspend fun getNote(id: String): NoteEntity? = dao.getNote(id)
 
     fun observeItems(noteId: String): Flow<List<ChecklistItemEntity>> = dao.observeItems(noteId)
+
+    suspend fun getItems(noteId: String): List<ChecklistItemEntity> = dao.getItems(noteId)
+
+    /** v5: everything the backup export needs — all notes with items. */
+    suspend fun getAllNotesWithItems(): List<NoteWithItems> =
+        dao.observeNotes().first().map { note ->
+            NoteWithItems(note, dao.getItems(note.id), dao.getPendingReminder(note.id))
+        }
 
     /** BUG-005: checklist progress for the list card — (done, total). */
     fun observeItemCounts(noteId: String): Flow<Pair<Int, Int>> =

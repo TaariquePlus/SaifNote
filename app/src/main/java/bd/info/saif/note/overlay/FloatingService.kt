@@ -10,6 +10,7 @@ import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
 import android.graphics.Paint
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
@@ -19,6 +20,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -77,6 +79,16 @@ import kotlinx.coroutines.launch
  * scroll-position memory (restored on re-float, shown as "Reading • NN%"
  * on library cards), keep-screen-on while auto-scrolling, and idle
  * auto-dim (fades after 6s untouched, any touch restores).
+ *
+ * v5 (2026-12-06): the floating note has ONLY two ideal themes — Dark
+ * (default) and White — chosen in the gear panel; the window background
+ * is the theme surface (the note colour lives on as the accent: progress
+ * bar, dock pill, card strip). New: share-to-SaifNote, teleprompter
+ * mirror mode, volume-key scrolling while auto-scrolling, a 3-2-1
+ * countdown before auto-scroll, current-line focus mode, reader fonts +
+ * line spacing, backup export/import, and multiple floating windows
+ * (the windows map already supports them — verified, no close-others
+ * path exists on the float route).
  *
  * - showNote(id): floating window over any app, edit in place, drag to move.
  * - Minimise: window becomes a slim edge pill (S04).
@@ -153,6 +165,48 @@ class FloatingService : Service() {
         }
     }
 
+    /**
+     * v5: the floating note has ONLY two ideal themes — Dark (default) and
+     * White — independent of the main app's System/Dark/Light setting.
+     * Dark: deep dark surface, soft white text. White: clean white surface,
+     * dark text. Both are AA: Dark text #F2F3F5 on #17191D ≈ 14.5:1, White
+     * text #17191C on #FFFFFF ≈ 15.5:1; muted text is 7:1+ on both. The
+     * note colour is NOT the background anymore — it survives as the
+     * accent (progress bar, dock pill, card strip) via noteAccent().
+     */
+    private data class FloatColors(
+        val bg: Int,
+        val surface: Int,
+        val text: Int,
+        val muted: Int,
+        val border: Int,
+        val accent: Int,
+        val onAccent: Int
+    )
+
+    private fun floatColors(): FloatColors =
+        if (SaifPrefs.getFloatingTheme(this) == SaifPrefs.FLOATING_THEME_WHITE) {
+            FloatColors(
+                bg = 0xFFFFFFFF.toInt(),
+                surface = 0xFFF6F7F9.toInt(),
+                text = 0xFF17191C.toInt(),
+                muted = 0xFF5B6470.toInt(),
+                border = 0xFFE3E6EA.toInt(),
+                accent = 0xFF0B3DCC.toInt(),
+                onAccent = 0xFFFFFFFF.toInt()
+            )
+        } else {
+            FloatColors(
+                bg = 0xFF17191D.toInt(),
+                surface = 0xFF202329.toInt(),
+                text = 0xFFF2F3F5.toInt(),
+                muted = 0xFF9AA3B0.toInt(),
+                border = 0xFF2E333D.toInt(),
+                accent = 0xFF6E96FF.toInt(),
+                onAccent = 0xFF0A1230.toInt()
+            )
+        }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var windowManager: WindowManager
@@ -207,13 +261,27 @@ class FloatingService : Service() {
         var readerDim: Boolean = false,
         var idleDimEnabled: Boolean = true,
         var idleDimRunnable: Runnable? = null,
-        var scrollSaveRunnable: Runnable? = null
+        var scrollSaveRunnable: Runnable? = null,
+        // v5: mirror mode, focus mode, volume-key scrolling, countdown.
+        var mirrored: Boolean = false,
+        var focusMode: Boolean = false,
+        var volumeScrollEnabled: Boolean = true,
+        var focusOverlay: View? = null,
+        var countdownView: TextView? = null,
+        var countdownRunnable: Runnable? = null,
+        var countdownActive: Boolean = false,
+        var panelFontLabels: MutableList<Pair<TextView, Int>> = mutableListOf(),
+        var panelSpacingLabels: MutableList<Pair<TextView, Int>> = mutableListOf(),
+        var panelThemeLabels: MutableList<Pair<TextView, String>> = mutableListOf()
     )
 
     /** Root view that reports every touch (down/move) so the idle-dim
-     *  timer can reset — touches on children flow through here first. */
+     *  timer can reset — touches on children flow through here first.
+     *  v5: also intercepts volume keys (dispatchKeyEvent) when the window
+     *  has focus — the reader scrolls a page per press, hands-free. */
     private class DimAwareFrameLayout(context: Context) : FrameLayout(context) {
         var onUserTouch: (() -> Unit)? = null
+        var onVolumeKey: ((Int) -> Boolean)? = null
 
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
             if (event.action == MotionEvent.ACTION_DOWN ||
@@ -223,13 +291,59 @@ class FloatingService : Service() {
             }
             return super.dispatchTouchEvent(event)
         }
+
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (event.action == KeyEvent.ACTION_DOWN &&
+                (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+                    event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+                onVolumeKey?.invoke(event.keyCode) == true
+            ) {
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
+    }
+
+    /**
+     * v5: focus mode — dims everything except a band ~2.5 lines tall at
+     * the vertical centre of the reader, with accent edges. The band is
+     * the current reading line: during auto-scroll the text flows through
+     * it. Not clickable, so touches fall through to the ScrollView below.
+     */
+    private class FocusOverlayView(context: Context) : View(context) {
+        var lineHeightPx: Float = 0f
+        var edgeColor: Int = 0xFF6E96FF.toInt()
+
+        private val dimPaint = Paint().apply {
+            color = AndroidColor.argb(150, 0, 0, 0)
+        }
+        private val edgePaint = Paint().apply {
+            strokeWidth = 4f
+            color = edgeColor
+        }
+
+        init {
+            isClickable = false
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            edgePaint.color = edgeColor
+            val bandH = (lineHeightPx * 2.5f).coerceAtLeast(80f)
+            val top = (height - bandH) / 2f
+            val bottom = top + bandH
+            canvas.drawRect(0f, 0f, width.toFloat(), top, dimPaint)
+            canvas.drawRect(0f, bottom, width.toFloat(), height.toFloat(), dimPaint)
+            canvas.drawLine(0f, top, width.toFloat(), top, edgePaint)
+            canvas.drawLine(0f, bottom, width.toFloat(), bottom, edgePaint)
+        }
     }
 
     override fun onCreate() {
         super.onCreate()
-        // The service outlives the activity: apply the stored theme here so
-        // classic views read the same palette as Compose.
-        SaifTokens.applyTheme(SaifPrefs.isDark(this))
+        // v5: the floating window no longer uses SaifTokens at all — its
+        // colours come from the Dark/White floating theme (floatColors()),
+        // and noteAccent() is theme-independent. No applyTheme() here.
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         repo = NotesRepository(AppDatabase.get(this).noteDao())
         ensureChannel()
@@ -379,20 +493,32 @@ class FloatingService : Service() {
             TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics
         ).toInt()
 
-    private fun noteBackground(color: String, transparency: Float): GradientDrawable {
-        val base = SaifTokens.noteColor(color).toArgb()
-        val withAlpha = ColorUtils.setAlphaComponent(base, (transparency * 255).toInt())
+    /**
+     * v5: the window background is the floating theme surface (Dark or
+     * White) with the transparency applied — NOT the note's pastel colour
+     * anymore. The note colour survives as the accent: progress bar fill,
+     * dock pill, library card strip.
+     */
+    private fun floatBackground(transparency: Float): GradientDrawable {
+        val colors = floatColors()
+        val withAlpha = ColorUtils.setAlphaComponent(
+            colors.bg, (transparency * 255).toInt()
+        )
         return GradientDrawable().apply {
             setColor(withAlpha)
             cornerRadius = dp(20).toFloat()
-            setStroke(dp(1), SaifTokens.Border.toArgb())
+            setStroke(dp(1), colors.border)
         }
     }
 
-    /** Re-apply the window background after a panel edit (colour /
-     *  transparency). Uses the window's live values, not the snapshot. */
+    /** Re-apply the window background after a panel edit (theme /
+     *  transparency / accent colour). Uses the window's live values. */
     private fun refreshBackground(window: FloatingWindow) {
-        window.root.background = noteBackground(window.noteColor, window.noteTransparency)
+        window.root.background = floatBackground(window.noteTransparency)
+        // The note colour is the accent now: progress bar follows it.
+        window.progressFill?.setBackgroundColor(
+            SaifTokens.noteAccent(window.noteColor).toArgb()
+        )
     }
 
     private fun baseParams(widthPx: Int, heightPx: Int): WindowManager.LayoutParams =
@@ -409,12 +535,13 @@ class FloatingService : Service() {
         ).apply { gravity = Gravity.TOP or Gravity.START }
 
     private fun createWindow(note: NoteEntity): FloatingWindow {
-        SaifTokens.applyTheme(SaifPrefs.isDark(this))
         // DimAwareFrameLayout root: content fills it, the resize grip floats
         // over the bottom-right corner. Soft shadow via elevation (rounded
-        // background gives the outline); the window itself is the note colour.
+        // background gives the outline); v5: the window is the floating
+        // theme surface (Dark or White), not the note colour.
+        val colors = floatColors()
         val root = DimAwareFrameLayout(this).apply {
-            background = noteBackground(note.color, note.transparency)
+            background = floatBackground(note.transparency)
             elevation = dp(8).toFloat()
         }
         val content = LinearLayout(this).apply {
@@ -438,27 +565,50 @@ class FloatingService : Service() {
             noteColor = note.color,
             noteTransparency = note.transparency,
             readerDim = SaifPrefs.isReaderDimEnabled(this),
-            idleDimEnabled = SaifPrefs.isIdleDimEnabled(this)
+            idleDimEnabled = SaifPrefs.isIdleDimEnabled(this),
+            mirrored = SaifPrefs.isMirrorEnabled(this),
+            focusMode = SaifPrefs.isFocusModeEnabled(this),
+            volumeScrollEnabled = SaifPrefs.isVolumeScrollEnabled(this)
         )
         // Any touch anywhere in the window wakes it from idle-dim.
         root.onUserTouch = { wakeWindow(window) }
+        // v5: volume keys scroll the reader a page per press — but only
+        // while auto-scroll is playing (see setAutoScroll), so the window
+        // is NOT focusable the rest of the time and normal volume/back
+        // behaviour is untouched. The handler itself lives here.
+        root.onVolumeKey = { keyCode ->
+            val scroll = window.readerScroll ?: return@onVolumeKey false
+            val step = (scroll.height * 0.85).toInt().coerceAtLeast(1)
+            when (keyCode) {
+                KeyEvent.KEYCODE_VOLUME_UP -> {
+                    scroll.smoothScrollBy(0, -step)
+                    true
+                }
+                KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                    scroll.smoothScrollBy(0, step)
+                    true
+                }
+                else -> false
+            }
+        }
         // Reader defaults up front — the gear panel (built below) shows them.
         window.fontSp = SaifPrefs.getReaderFontSp(this)
         window.speed = SaifPrefs.getReaderSpeed(this)
 
         // v4: thin reading-progress bar at the very top (text notes only).
+        // v5: the fill is the NOTE colour accent (the theme owns the rest).
         if (note.type != "checklist") {
             val progressTrack = FrameLayout(this).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(3)
                 )
-                setBackgroundColor(SaifTokens.Border.toArgb())
+                setBackgroundColor(colors.border)
             }
             val progressFill = View(this).apply {
                 layoutParams = FrameLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.MATCH_PARENT
                 )
-                setBackgroundColor(SaifTokens.Accent.toArgb())
+                setBackgroundColor(SaifTokens.noteAccent(note.color).toArgb())
             }
             progressTrack.addView(progressFill)
             window.progressFill = progressFill
@@ -616,6 +766,12 @@ class FloatingService : Service() {
                         if (now - lastTapUp < 350) openFullEditor(note.id)
                         lastTapUp = now
                     }
+                    // v5: dragging the strip dropped focus (makeNotFocusable
+                    // on ACTION_DOWN) — if auto-scroll is playing, the
+                    // volume keys must keep working, so take focus back.
+                    if (window.autoScrolling && window.volumeScrollEnabled) {
+                        refocusForVolume(window)
+                    }
                     scope.launch {
                         // BUG-002: `note` is the snapshot captured when the
                         // window was created — saving it would overwrite any
@@ -684,36 +840,85 @@ class FloatingService : Service() {
      * except minimise (—) + close (×). Touching/dragging the text pauses
      * auto-scroll immediately.
      */
+    /**
+     * v5: apply the reader's look — font family, line spacing, mirror —
+     * to the live TextView. Called at build time and on every panel change.
+     */
+    private fun applyReaderStyle(window: FloatingWindow) {
+        val text = window.readerText ?: return
+        text.typeface = when (SaifPrefs.getReaderFont(this)) {
+            SaifPrefs.READER_FONT_SERIF -> Typeface.SERIF
+            SaifPrefs.READER_FONT_MONO -> Typeface.MONOSPACE
+            else -> Typeface.DEFAULT
+        }
+        text.setLineSpacing(
+            0f, SaifPrefs.LINE_SPACING_VALUES[SaifPrefs.getLineSpacing(this)]
+        )
+        text.scaleX = if (window.mirrored) -1f else 1f
+        // The focus band is ~2.5 lines tall — it follows the line height.
+        (window.focusOverlay as? FocusOverlayView)?.let { overlay ->
+            text.post {
+                overlay.lineHeightPx = text.lineHeight.toFloat()
+                overlay.invalidate()
+            }
+        }
+    }
+
     private fun buildReaderBody(window: FloatingWindow, note: NoteEntity): View {
         window.fontSp = SaifPrefs.getReaderFontSp(this)
         window.speed = SaifPrefs.getReaderSpeed(this)
+        val colors = floatColors()
 
         val text = TextView(this).apply {
             this.text = note.bodyText.ifBlank { "Empty text" }
-            setTextColor(SaifTokens.Text.toArgb())
+            setTextColor(colors.text)
             textSize = window.fontSp
-            setLineSpacing(0f, 1.35f)
             setPadding(dp(4), dp(4), dp(4), dp(4))
         }
         window.readerText = text
 
         val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             )
             isVerticalScrollBarEnabled = false
             addView(text)
         }
         window.readerScroll = scroll
+        // v5: font / spacing / mirror apply here (and live, from the panel).
+        applyReaderStyle(window)
+
+        // v5: the reader area is a wrapper — ScrollView below, focus
+        // overlay on top (not clickable, so touches fall through to the
+        // ScrollView). The overlay is visible only in focus mode.
+        val wrapper = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            addView(scroll)
+        }
+        val focusOverlay = FocusOverlayView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            edgeColor = colors.accent
+            visibility = if (window.focusMode) View.VISIBLE else View.GONE
+        }
+        window.focusOverlay = focusOverlay
+        wrapper.addView(focusOverlay)
+        text.post {
+            focusOverlay.lineHeightPx = text.lineHeight.toFloat()
+            focusOverlay.invalidate()
+        }
 
         // Slim control strip, overlaid at the bottom of the window.
         val strip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                setColor(ColorUtils.setAlphaComponent(SaifTokens.SurfaceElevated.toArgb(), 235))
+                setColor(ColorUtils.setAlphaComponent(colors.surface, 235))
                 cornerRadius = dp(12).toFloat()
-                setStroke(dp(1), SaifTokens.Border.toArgb())
+                setStroke(dp(1), colors.border)
             }
             setPadding(dp(4), dp(2), dp(4), dp(2))
             layoutParams = FrameLayout.LayoutParams(
@@ -724,8 +929,14 @@ class FloatingService : Service() {
             }
             visibility = View.GONE
         }
+        // v5: play goes through the 3-2-1 countdown first; tapping again
+        // while counting down cancels it.
         val playPause = stripControl("▶", "Play auto-scroll") {
-            setAutoScroll(window, !window.autoScrolling)
+            when {
+                window.autoScrolling -> setAutoScroll(window, false)
+                window.countdownActive -> cancelCountdown(window)
+                else -> startCountdown(window)
+            }
         }
         val speed = stripControl(SaifPrefs.READER_SPEED_LABELS[window.speed], "Auto-scroll speed") {
             window.speed = (window.speed + 1) % 3
@@ -783,6 +994,7 @@ class FloatingService : Service() {
                     downY = event.rawY
                     downTime = SystemClock.uptimeMillis()
                     if (window.autoScrolling) setAutoScroll(window, false)
+                    if (window.countdownActive) cancelCountdown(window)
                 }
                 MotionEvent.ACTION_UP -> {
                     val moved = abs(event.rawX - downX) > dp(8) ||
@@ -794,7 +1006,76 @@ class FloatingService : Service() {
             }
             false
         }
-        return scroll
+        return wrapper
+    }
+
+    // -- v5: 3-2-1 countdown --------------------------------------------------
+    // When auto-scroll starts from the floating controls, a big number
+    // counts 3-2-1 over the text first, so the user can get ready to
+    // record. Tapping pause (or touching the text) cancels it.
+
+    private fun startCountdown(window: FloatingWindow) {
+        // Nothing to scroll — don't count down to a dead end.
+        val scroll = window.readerScroll ?: return
+        val text = window.readerText ?: return
+        if ((text.height - scroll.height) <= 0) return
+        val view = TextView(this).apply {
+            text = "3"
+            textSize = 72f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(0xFFFFFFFF.toInt())
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(AndroidColor.argb(160, 0, 0, 0))
+            }
+            setPadding(dp(28), dp(28), dp(28), dp(28))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+        window.countdownView = view
+        window.countdownActive = true
+        window.playPauseLabel?.text = "⏸"
+        window.playPauseLabel?.contentDescription = "Cancel countdown"
+        (window.root as? FrameLayout)?.addView(view)
+        // "3" is already showing — the first tick shows "2".
+        var n = 2
+        val tick = object : Runnable {
+            override fun run() {
+                if (!window.countdownActive) return
+                if (n <= 0) {
+                    cancelCountdown(window, startScrolling = true)
+                    return
+                }
+                view.text = "$n"
+                n--
+                handler.postDelayed(this, 700)
+            }
+        }
+        window.countdownRunnable = tick
+        handler.postDelayed(tick, 700)
+        showStrip(window)
+    }
+
+    private fun cancelCountdown(window: FloatingWindow, startScrolling: Boolean = false) {
+        window.countdownRunnable?.let { handler.removeCallbacks(it) }
+        window.countdownRunnable = null
+        window.countdownActive = false
+        window.countdownView?.let { view ->
+            try {
+                (window.root as? FrameLayout)?.removeView(view)
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+        window.countdownView = null
+        if (startScrolling) {
+            setAutoScroll(window, true)
+        } else {
+            window.playPauseLabel?.text = "▶"
+            window.playPauseLabel?.contentDescription = "Play auto-scroll"
+        }
     }
 
     /** v4: called on every scroll change — moves the progress bar and
@@ -837,7 +1118,7 @@ class FloatingService : Service() {
             this.text = text
             contentDescription = description
             textSize = 16f
-            setTextColor(SaifTokens.Text.toArgb())
+            setTextColor(floatColors().text)
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(6), dp(12), dp(6))
             minWidth = dp(44)
@@ -868,7 +1149,12 @@ class FloatingService : Service() {
     /** Auto-scroll (teleprompter): scrolls the reader a few px every 50ms.
      *  Stops by itself at the bottom. Speeds are app-wide reader defaults.
      *  v4: while playing, the screen is kept on (FLAG_KEEP_SCREEN_ON) so it
-     *  never sleeps mid-recording, and idle-dim is suspended. */
+     *  never sleeps mid-recording, and idle-dim is suspended.
+     *  v5: while playing, the window also takes key focus (only if the
+     *  "Volume keys scroll" toggle is on) so volume up/down scroll a page
+     *  hands-free. Focus is given back the moment playback stops — the
+     *  window is NOT focusable the rest of the time, so normal volume and
+     *  back-button behaviour in other apps is untouched. */
     private fun setAutoScroll(window: FloatingWindow, play: Boolean) {
         window.autoScrolling = play
         window.playPauseLabel?.text = if (play) "⏸" else "▶"
@@ -880,7 +1166,10 @@ class FloatingService : Service() {
             // Never fade while the user is watching it scroll.
             window.idleDimRunnable?.let { handler.removeCallbacks(it) }
             window.root.alpha = 1f
+            if (window.volumeScrollEnabled) refocusForVolume(window)
         } else {
+            cancelCountdown(window)
+            if (window.volumeScrollEnabled) restoreNotFocusable(window)
             resetIdleTimer(window)
         }
         if (!play) return
@@ -904,12 +1193,47 @@ class FloatingService : Service() {
 
     private fun stopAutoScroll(window: FloatingWindow) {
         window.autoScrolling = false
+        cancelCountdown(window)
         window.scrollRunnable?.let { handler.removeCallbacks(it) }
         window.hideStripRunnable?.let { handler.removeCallbacks(it) }
         window.idleDimRunnable?.let { handler.removeCallbacks(it) }
         window.scrollSaveRunnable?.let { handler.removeCallbacks(it) }
         setWindowKeepScreenOn(window, false)
+        if (window.volumeScrollEnabled) restoreNotFocusable(window)
         saveScrollFraction(window)
+    }
+
+    /**
+     * v5: volume-key scrolling — the window takes key focus so its
+     * DimAwareFrameLayout receives volume keys (see onVolumeKey). Only
+     * ever called while auto-scroll is playing; the focus is given back
+     * as soon as playback stops, so the underlying app keeps normal
+     * volume/back behaviour the rest of the time.
+     */
+    private fun refocusForVolume(window: FloatingWindow) {
+        window.params.flags = window.params.flags and
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+        window.root.isFocusableInTouchMode = true
+        try {
+            windowManager.updateViewLayout(window.root, window.params)
+        } catch (_: IllegalArgumentException) {
+            // Not attached (docked/closed) — nothing to focus.
+            return
+        }
+        window.root.requestFocus()
+    }
+
+    /** Give key focus back: re-add FLAG_NOT_FOCUSABLE, tolerating a
+     *  window that is already gone (dock/close paths). */
+    private fun restoreNotFocusable(window: FloatingWindow) {
+        if (window.params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE != 0) return
+        window.params.flags = window.params.flags or
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        try {
+            windowManager.updateViewLayout(window.root, window.params)
+        } catch (_: IllegalArgumentException) {
+            // Already removed — nothing to update.
+        }
     }
 
     /** v4: FLAG_KEEP_SCREEN_ON on the window params, applied live. */
@@ -967,7 +1291,10 @@ class FloatingService : Service() {
         }
         inner.addView(panelLabel("Reader settings"))
 
-        // Colour swatches.
+        // Colour swatches — v5: the note colour is the ACCENT now (progress
+        // bar, dock pill, card strip); the window itself is the Dark/White
+        // floating theme below.
+        inner.addView(panelLabel("Accent colour"))
         val swatchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1004,6 +1331,39 @@ class FloatingService : Service() {
         }
         inner.addView(seek)
 
+        // v5: floating theme — ONLY Dark and White (the main app keeps its
+        // own System/Dark/Light setting). Changing it rebuilds the window
+        // in the new theme (position, size and scroll position are kept).
+        inner.addView(panelLabel("Floating theme"))
+        val themeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        window.panelThemeLabels.clear()
+        for (theme in listOf(
+            SaifPrefs.FLOATING_THEME_DARK to "Dark",
+            SaifPrefs.FLOATING_THEME_WHITE to "White"
+        )) {
+            val label = TextView(this).apply {
+                text = theme.second
+                textSize = 14f
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                minWidth = dp(56)
+                minimumWidth = dp(56)
+                contentDescription = "Floating theme ${theme.second}"
+                setOnClickListener {
+                    SaifPrefs.setFloatingTheme(this@FloatingService, theme.first)
+                    refreshPanelThemes(window)
+                    recreateWindow(window)
+                }
+            }
+            window.panelThemeLabels.add(label to theme.first)
+            themeRow.addView(label)
+        }
+        refreshPanelThemes(window)
+        inner.addView(themeRow)
+
         if (isText) {
             // Text size row.
             val sizeRow = LinearLayout(this).apply {
@@ -1017,7 +1377,7 @@ class FloatingService : Service() {
             val sizeLabel = TextView(this).apply {
                 text = "${window.fontSp.toInt()}sp"
                 textSize = 14f
-                setTextColor(SaifTokens.Text.toArgb())
+                setTextColor(floatColors().text)
                 gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(dp(48), ViewGroup.LayoutParams.WRAP_CONTENT)
             }
@@ -1057,6 +1417,68 @@ class FloatingService : Service() {
             }
             refreshPanelSpeeds(window)
             inner.addView(speedRow)
+
+            // v5: reader font (Sans / Serif / Mono).
+            val fontRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            fontRow.addView(panelLabel("Font").apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            window.panelFontLabels.clear()
+            for (i in 0..2) {
+                val label = TextView(this).apply {
+                    text = SaifPrefs.READER_FONT_LABELS[i]
+                    textSize = 14f
+                    gravity = Gravity.CENTER
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    minWidth = dp(48)
+                    minimumWidth = dp(48)
+                    contentDescription = "Reader font ${SaifPrefs.READER_FONT_LABELS[i]}"
+                    setOnClickListener {
+                        SaifPrefs.setReaderFont(this@FloatingService, i)
+                        applyReaderStyle(window)
+                        refreshPanelFonts(window)
+                        wakeWindow(window)
+                    }
+                }
+                window.panelFontLabels.add(label to i)
+                fontRow.addView(label)
+            }
+            refreshPanelFonts(window)
+            inner.addView(fontRow)
+
+            // v5: line spacing (compact / comfortable / roomy).
+            val spacingRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            spacingRow.addView(panelLabel("Line spacing").apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            window.panelSpacingLabels.clear()
+            for (i in 0..2) {
+                val label = TextView(this).apply {
+                    text = SaifPrefs.LINE_SPACING_LABELS[i]
+                    textSize = 14f
+                    gravity = Gravity.CENTER
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    minWidth = dp(48)
+                    minimumWidth = dp(48)
+                    contentDescription = "Line spacing ${SaifPrefs.LINE_SPACING_LABELS[i]}"
+                    setOnClickListener {
+                        SaifPrefs.setLineSpacing(this@FloatingService, i)
+                        applyReaderStyle(window)
+                        refreshPanelSpacing(window)
+                        wakeWindow(window)
+                    }
+                }
+                window.panelSpacingLabels.add(label to i)
+                spacingRow.addView(label)
+            }
+            refreshPanelSpacing(window)
+            inner.addView(spacingRow)
         }
 
         // Background dim + idle-dim toggles.
@@ -1077,6 +1499,38 @@ class FloatingService : Service() {
             }
         })
 
+        if (isText) {
+            // v5: mirror mode — flips the text for a beam-splitter
+            // teleprompter rig.
+            inner.addView(panelSwitchRow("Mirror text", window.mirrored) { enabled ->
+                window.mirrored = enabled
+                SaifPrefs.setMirrorEnabled(this, enabled)
+                applyReaderStyle(window)
+                wakeWindow(window)
+            })
+            // v5: focus mode — dims everything except the current
+            // reading band (the line the auto-scroll is passing through).
+            inner.addView(panelSwitchRow("Focus mode", window.focusMode) { enabled ->
+                window.focusMode = enabled
+                SaifPrefs.setFocusModeEnabled(this, enabled)
+                window.focusOverlay?.visibility =
+                    if (enabled) View.VISIBLE else View.GONE
+                wakeWindow(window)
+            })
+            // v5: volume keys scroll a page while auto-scroll is playing
+            // (hands-free while recording). The window only takes key
+            // focus during playback — normal volume/back behaviour
+            // returns the moment it stops.
+            inner.addView(
+                panelSwitchRow("Volume keys scroll", window.volumeScrollEnabled) { enabled ->
+                    window.volumeScrollEnabled = enabled
+                    SaifPrefs.setVolumeScrollEnabled(this, enabled)
+                    if (!enabled && window.autoScrolling) restoreNotFocusable(window)
+                    wakeWindow(window)
+                }
+            )
+        }
+
         // The panel scrolls internally if the window is too short for it.
         return ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1092,7 +1546,7 @@ class FloatingService : Service() {
         TextView(this).apply {
             this.text = text
             textSize = 12f
-            setTextColor(SaifTokens.TextMuted.toArgb())
+            setTextColor(floatColors().muted)
             setPadding(dp(4), dp(6), dp(4), dp(2))
         }
 
@@ -1101,7 +1555,7 @@ class FloatingService : Service() {
             this.text = text
             contentDescription = description
             textSize = 16f
-            setTextColor(SaifTokens.Text.toArgb())
+            setTextColor(floatColors().text)
             gravity = Gravity.CENTER
             setPadding(dp(10), dp(6), dp(10), dp(6))
             minWidth = dp(44)
@@ -1123,7 +1577,7 @@ class FloatingService : Service() {
         val text = TextView(this).apply {
             this.text = label
             textSize = 14f
-            setTextColor(SaifTokens.Text.toArgb())
+            setTextColor(floatColors().text)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val toggle = Switch(this).apply {
@@ -1157,9 +1611,10 @@ class FloatingService : Service() {
         GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(SaifTokens.noteAccent(color).toArgb())
+            val colors = floatColors()
             setStroke(
                 dp(if (selected) 2 else 1),
-                (if (selected) SaifTokens.Text else SaifTokens.Border).toArgb()
+                if (selected) colors.text else colors.border
             )
         }
 
@@ -1170,13 +1625,76 @@ class FloatingService : Service() {
     }
 
     private fun refreshPanelSpeeds(window: FloatingWindow) {
+        val colors = floatColors()
         window.panelSpeedLabels.forEach { (label, i) ->
             val selected = window.speed == i
-            label.setTextColor(
-                (if (selected) SaifTokens.Accent else SaifTokens.TextMuted).toArgb()
-            )
+            label.setTextColor(if (selected) colors.accent else colors.muted)
             label.setTypeface(null, if (selected) android.graphics.Typeface.BOLD
             else android.graphics.Typeface.NORMAL)
+        }
+    }
+
+    /** v5: selected-option styling for the font row. */
+    private fun refreshPanelFonts(window: FloatingWindow) {
+        val colors = floatColors()
+        val current = SaifPrefs.getReaderFont(this)
+        window.panelFontLabels.forEach { (label, i) ->
+            val selected = current == i
+            label.setTextColor(if (selected) colors.accent else colors.muted)
+            label.setTypeface(null, if (selected) android.graphics.Typeface.BOLD
+            else android.graphics.Typeface.NORMAL)
+        }
+    }
+
+    /** v5: selected-option styling for the line-spacing row. */
+    private fun refreshPanelSpacing(window: FloatingWindow) {
+        val colors = floatColors()
+        val current = SaifPrefs.getLineSpacing(this)
+        window.panelSpacingLabels.forEach { (label, i) ->
+            val selected = current == i
+            label.setTextColor(if (selected) colors.accent else colors.muted)
+            label.setTypeface(null, if (selected) android.graphics.Typeface.BOLD
+            else android.graphics.Typeface.NORMAL)
+        }
+    }
+
+    /** v5: selected-option styling for the floating-theme row. */
+    private fun refreshPanelThemes(window: FloatingWindow) {
+        val colors = floatColors()
+        val current = SaifPrefs.getFloatingTheme(this)
+        window.panelThemeLabels.forEach { (label, theme) ->
+            val selected = current == theme
+            label.setTextColor(if (selected) colors.accent else colors.muted)
+            label.setTypeface(null, if (selected) android.graphics.Typeface.BOLD
+            else android.graphics.Typeface.NORMAL)
+        }
+    }
+
+    /**
+     * v5: rebuild a floating window in place — used when the floating
+     * theme changes, so every colour in the window follows the new theme.
+     * Position, size and scroll position are kept (scroll fraction is
+     * saved first, then restored by the new window's reader).
+     */
+    private fun recreateWindow(window: FloatingWindow) {
+        val noteId = window.noteId
+        saveScrollFraction(window)
+        stopAutoScroll(window)
+        val oldParams = window.params
+        try {
+            windowManager.removeView(window.root)
+        } catch (_: IllegalArgumentException) {
+        }
+        windows.remove(noteId)
+        scope.launch {
+            val note = repo.getNote(noteId) ?: return@launch
+            val fresh = createWindow(note)
+            fresh.params.x = oldParams.x
+            fresh.params.y = oldParams.y
+            fresh.params.width = oldParams.width
+            fresh.params.height = oldParams.height
+            windows[noteId] = fresh
+            windowManager.addView(fresh.root, fresh.params)
         }
     }
 
@@ -1249,8 +1767,9 @@ class FloatingService : Service() {
             }
             val text = EditText(this).apply {
                 setText(item.text)
+                val colors = floatColors()
                 setTextColor(
-                    if (item.done) SaifTokens.TextMuted.toArgb() else SaifTokens.Text.toArgb()
+                    if (item.done) colors.muted else colors.text
                 )
                 background = null
                 textSize = 16f
@@ -1290,14 +1809,15 @@ class FloatingService : Service() {
         } catch (_: IllegalArgumentException) {
         }
         val note = runBlockingNote(window.noteId) ?: return
-        // Slim, calm edge pill in the note colour — no icon, no glyph, just
-        // a tab to tap to restore (redesign 2026-12-04).
+        // Slim, calm edge pill in the note ACCENT colour (v5: the note
+        // colour is the accent now) — no icon, no glyph, just a tab to
+        // tap to restore (redesign 2026-12-04).
         val dock = View(this).apply {
             background = GradientDrawable().apply {
-                val base = SaifTokens.noteColor(note.color).toArgb()
+                val base = SaifTokens.noteAccent(note.color).toArgb()
                 setColor(ColorUtils.setAlphaComponent(base, (note.transparency * 255).toInt()))
                 cornerRadius = dp(8).toFloat()
-                setStroke(dp(1), SaifTokens.Border.toArgb())
+                setStroke(dp(1), floatColors().border)
             }
             contentDescription = noteHeadline(note)
             setOnClickListener { expandWindow(window) }
@@ -1351,9 +1871,9 @@ class FloatingService : Service() {
             text = "≡"
             textSize = 22f
             gravity = Gravity.CENTER
-            setTextColor(SaifTokens.OnAccent.toArgb())
+            setTextColor(floatColors().onAccent)
             background = GradientDrawable().apply {
-                setColor(SaifTokens.Accent.toArgb())
+                setColor(floatColors().accent)
                 shape = GradientDrawable.OVAL
             }
             contentDescription = "SaifNote menu"
@@ -1388,9 +1908,9 @@ class FloatingService : Service() {
         val menu = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
-                setColor(SaifTokens.SurfaceElevated.toArgb())
+                setColor(floatColors().surface)
                 cornerRadius = dp(16).toFloat()
-                setStroke(dp(1), SaifTokens.Border.toArgb())
+                setStroke(dp(1), floatColors().border)
             }
             setPadding(dp(12), dp(12), dp(12), dp(12))
         }
@@ -1409,14 +1929,14 @@ class FloatingService : Service() {
                 if (notes.isEmpty()) {
                     menu.addView(TextView(this@FloatingService).apply {
                         text = "No notes yet — create your first one."
-                        setTextColor(SaifTokens.TextMuted.toArgb())
+                        setTextColor(floatColors().muted)
                         textSize = 14f
                     })
                 }
                 notes.forEach { note ->
                     menu.addView(TextView(this@FloatingService).apply {
                         text = noteHeadline(note).ifBlank { "Empty note" }
-                        setTextColor(SaifTokens.Text.toArgb())
+                        setTextColor(floatColors().text)
                         textSize = 16.sp()
                         setPadding(dp(8), dp(12), dp(8), dp(12))
                         setOnClickListener {
@@ -1489,7 +2009,7 @@ class FloatingService : Service() {
             this.text = text
             contentDescription = description
             textSize = 18f
-            setTextColor(SaifTokens.TextMuted.toArgb())
+            setTextColor(floatColors().muted)
             gravity = Gravity.CENTER
             setPadding(dp(8), dp(2), dp(8), dp(2))
             minWidth = dp(32)
@@ -1504,7 +2024,7 @@ class FloatingService : Service() {
         TextView(this).apply {
             this.text = text
             textSize = 16f
-            setTextColor(SaifTokens.Text.toArgb())
+            setTextColor(floatColors().text)
             setPadding(dp(8), dp(12), dp(8), dp(12))
             setOnClickListener { onClick() }
         }

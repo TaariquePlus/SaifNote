@@ -12,6 +12,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -22,6 +25,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import bd.info.saif.note.data.SaifPrefs
 import bd.info.saif.note.design.SaifTokens
 import bd.info.saif.note.ui.screens.SplashScreen
@@ -72,6 +77,12 @@ class MainActivity : ComponentActivity() {
     private var pendingFloatNoteId: String? = null
 
     /**
+     * v5: share-to-SaifNote — the id of a text just shared in from another
+     * app, waiting for the user to accept or decline floating it.
+     */
+    private val shareOfferNoteId = mutableStateOf<String?>(null)
+
+    /**
      * BUG-008: Android 13+ needs a runtime grant for notifications, or
      * reminder notifications silently never appear. Asked once, on first
      * launch — never nagged again after a denial (SaifPrefs flag). The
@@ -118,6 +129,29 @@ class MainActivity : ComponentActivity() {
                     nav, viewModel, ::floatNote,
                     onThemeChange = { theme = it }
                 )
+                // v5: share-to-SaifNote — a text shared from another app
+                // was saved; offer to float it right away.
+                val offerId = shareOfferNoteId.value
+                if (offerId != null) {
+                    AlertDialog(
+                        onDismissRequest = { shareOfferNoteId.value = null },
+                        title = { Text("Shared text saved") },
+                        text = { Text("Float it over other apps to read while recording?") },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                shareOfferNoteId.value = null
+                                lifecycleScope.launch {
+                                    app.repository.getNote(offerId)?.let { floatNote(it) }
+                                }
+                            }) { Text("Float now") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { shareOfferNoteId.value = null }) {
+                                Text("Later")
+                            }
+                        }
+                    )
+                }
             }
         }
         handleIntent(intent)
@@ -176,6 +210,19 @@ class MainActivity : ComponentActivity() {
             "bd.info.saif.note.NEW_NOTE" -> {
                 viewModel.createNote { id ->
                     navController?.navigate("editor/$id")
+                }
+            }
+            // v5: share-to-SaifNote — text shared from any app (browser,
+            // messenger, notes app…). Saved as a new text; the dialog
+            // above offers to float it immediately.
+            Intent.ACTION_SEND -> {
+                if (intent.type == "text/plain") {
+                    val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+                    if (!text.isNullOrEmpty()) {
+                        viewModel.createNoteWithBody(text) { id ->
+                            shareOfferNoteId.value = id
+                        }
+                    }
                 }
             }
         }

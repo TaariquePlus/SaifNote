@@ -24,6 +24,15 @@ object SaifPrefs {
     private const val KEY_SCROLL_PREFIX = "scroll_"
     private const val KEY_HIDDEN_ALL = "hidden_all"
     private const val KEY_NOTIFICATION_ASKED = "notification_asked"
+    // v5: floating-note themes (Dark / White ONLY — the main app keeps its
+    // own System/Dark/Light setting), reader font + line spacing, mirror,
+    // focus mode, volume-key scrolling.
+    private const val KEY_FLOATING_THEME = "floating_theme"
+    private const val KEY_READER_FONT = "reader_font"
+    private const val KEY_LINE_SPACING = "reader_line_spacing"
+    private const val KEY_READER_MIRROR = "reader_mirror"
+    private const val KEY_FOCUS_MODE = "reader_focus"
+    private const val KEY_VOLUME_SCROLL = "volume_scroll"
     const val KEY_MENU_BUBBLE = "menu_bubble"
 
     const val THEME_DARK = "dark"
@@ -41,6 +50,21 @@ object SaifPrefs {
     /** Speeds in px scrolled per 50ms tick: 0.5x / 1x / 2x. */
     val READER_SPEED_PX = intArrayOf(1, 2, 4)
     val READER_SPEED_LABELS = arrayOf("0.5×", "1×", "2×")
+
+    /** v5: the floating note has ONLY two ideal themes — Dark (default)
+     *  and White. The main app's System/Dark/Light setting is separate. */
+    const val FLOATING_THEME_DARK = "dark"
+    const val FLOATING_THEME_WHITE = "white"
+
+    /** v5: reader fonts — system sans (default), serif, monospace. */
+    const val READER_FONT_DEFAULT = 0
+    const val READER_FONT_SERIF = 1
+    const val READER_FONT_MONO = 2
+    val READER_FONT_LABELS = arrayOf("Sans", "Serif", "Mono")
+
+    /** v5: line spacing — compact / comfortable (default) / roomy. */
+    val LINE_SPACING_VALUES = floatArrayOf(1.15f, 1.35f, 1.7f)
+    val LINE_SPACING_LABELS = arrayOf("1.15×", "1.35×", "1.7×")
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -79,6 +103,60 @@ object SaifPrefs {
 
     fun setReaderSpeed(context: Context, speed: Int) {
         prefs(context).edit().putInt(KEY_READER_SPEED, speed.coerceIn(0, 2)).apply()
+    }
+
+    /** v5: floating-note theme — Dark (default) or White, nothing else. */
+    fun getFloatingTheme(context: Context): String =
+        prefs(context).getString(KEY_FLOATING_THEME, FLOATING_THEME_DARK)
+            ?: FLOATING_THEME_DARK
+
+    fun setFloatingTheme(context: Context, theme: String) {
+        val value = if (theme == FLOATING_THEME_WHITE) FLOATING_THEME_WHITE
+        else FLOATING_THEME_DARK
+        prefs(context).edit().putString(KEY_FLOATING_THEME, value).apply()
+    }
+
+    /** v5: reader font family (0 Sans / 1 Serif / 2 Mono). */
+    fun getReaderFont(context: Context): Int =
+        prefs(context).getInt(KEY_READER_FONT, READER_FONT_DEFAULT)
+            .coerceIn(0, 2)
+
+    fun setReaderFont(context: Context, font: Int) {
+        prefs(context).edit().putInt(KEY_READER_FONT, font.coerceIn(0, 2)).apply()
+    }
+
+    /** v5: line-spacing index into LINE_SPACING_VALUES (default 1 = 1.35×). */
+    fun getLineSpacing(context: Context): Int =
+        prefs(context).getInt(KEY_LINE_SPACING, 1).coerceIn(0, 2)
+
+    fun setLineSpacing(context: Context, index: Int) {
+        prefs(context).edit().putInt(KEY_LINE_SPACING, index.coerceIn(0, 2)).apply()
+    }
+
+    /** v5: mirror mode — flips the reader text horizontally for a
+     *  beam-splitter teleprompter rig. Off by default. */
+    fun isMirrorEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_READER_MIRROR, false)
+
+    fun setMirrorEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_READER_MIRROR, enabled).apply()
+    }
+
+    /** v5: focus mode — dims everything except the current reading band. */
+    fun isFocusModeEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_FOCUS_MODE, false)
+
+    fun setFocusModeEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_FOCUS_MODE, enabled).apply()
+    }
+
+    /** v5: volume keys scroll the reader while auto-scroll is playing
+     *  (hands-free while recording). On by default. */
+    fun isVolumeScrollEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_VOLUME_SCROLL, true)
+
+    fun setVolumeScrollEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_VOLUME_SCROLL, enabled).apply()
     }
 
     fun getDefaultTransparency(context: Context): Float =

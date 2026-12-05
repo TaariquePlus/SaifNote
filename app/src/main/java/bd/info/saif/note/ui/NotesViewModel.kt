@@ -69,6 +69,41 @@ class NotesViewModel(
         }
     }
 
+    /** v5: share-to-SaifNote — a text shared from another app becomes a
+     *  new saved text. The title is derived from its first line. */
+    fun createNoteWithBody(body: String, onCreated: (String) -> Unit) {
+        viewModelScope.launch {
+            val id = repo.createNote(
+                body = body,
+                transparency = SaifPrefs.getDefaultTransparency(appContext)
+            )
+            refreshWidget()
+            onCreated(id)
+        }
+    }
+
+    /** v5: backup export — one human-readable file with every saved text. */
+    suspend fun exportBackup(): String =
+        bd.info.saif.note.data.NoteBackup.export(repo.getAllNotesWithItems())
+
+    /** v5: backup import — returns how many texts were created. */
+    suspend fun importBackup(content: String, fileName: String): Int {
+        val entries = bd.info.saif.note.data.NoteBackup.parse(content, fileName)
+        var created = 0
+        for ((title, body) in entries) {
+            val id = repo.createNote(
+                body = body,
+                transparency = SaifPrefs.getDefaultTransparency(appContext)
+            )
+            if (title != "Untitled") {
+                repo.getNote(id)?.let { repo.updateNote(it.copy(title = title)) }
+            }
+            created++
+        }
+        if (created > 0) refreshWidget()
+        return created
+    }
+
     fun saveNote(note: NoteEntity) {
         viewModelScope.launch {
             repo.updateNote(note)
