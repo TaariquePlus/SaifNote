@@ -10,6 +10,7 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -41,20 +42,27 @@ import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Minimize
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.Opacity
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -76,14 +84,19 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import bd.info.saif.note.R
 import bd.info.saif.note.data.ChecklistItemEntity
 import bd.info.saif.note.data.NoteEntity
 import bd.info.saif.note.data.SaifPrefs
@@ -102,6 +115,7 @@ import bd.info.saif.note.overlay.FloatingService
 import bd.info.saif.note.reminders.ReminderScheduler
 import bd.info.saif.note.reminders.hasNotificationPermission
 import bd.info.saif.note.ui.NotesViewModel
+import bd.info.saif.note.ui.ThemeState
 import java.util.Calendar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -188,6 +202,10 @@ fun NotesListScreen(
                 AppTopBar(
                     title = "${selected.size} selected",
                     onBack = { selected = emptySet() },
+                    // No theme toggle here — 4 selection actions already
+                    // fill the bar; a 5th icon would clip Delete on a
+                    // narrow phone (audit fix, 1.2.0).
+                    showThemeToggle = false,
                     actions = {
                         SmallIconButton(
                             icon = Icons.Filled.ContentCopy,
@@ -846,13 +864,15 @@ fun pickDateTime(context: android.content.Context, onPicked: (Long) -> Unit) {
 fun SettingsScreen(
     vm: NotesViewModel,
     onOpenAbout: () -> Unit,
-    onBack: () -> Unit,
-    onThemeChange: (String) -> Unit = {}
+    onBack: () -> Unit
 ) {
     val context = LocalContext.current
     val hiddenAll by vm.hiddenAll.collectAsState()
     var menuBubble by remember { mutableStateOf(SaifPrefs.isMenuBubbleEnabled(context)) }
-    var theme by remember { mutableStateOf(SaifPrefs.getTheme(context)) }
+    // Shared theme (1.2.0): the SAME value the top-bar toggle and the
+    // floating panel toggle write — changing it here updates the toggle
+    // icon everywhere, and vice versa. No local copy.
+    val theme by ThemeState.theme.collectAsState()
     var readerFontSp by remember { mutableStateOf(SaifPrefs.getReaderFontSp(context)) }
     var readerSpeed by remember { mutableStateOf(SaifPrefs.getReaderSpeed(context)) }
     var defaultTransparency by remember { mutableStateOf(SaifPrefs.getDefaultTransparency(context)) }
@@ -861,6 +881,15 @@ fun SettingsScreen(
     // v5: reader font + line spacing defaults, backup export/import.
     var readerFont by remember { mutableStateOf(SaifPrefs.getReaderFont(context)) }
     var readerSpacing by remember { mutableStateOf(SaifPrefs.getLineSpacing(context)) }
+    // 1.2.0: the reader defaults that used to live in the floating panel
+    // (dim, fade, mirror, focus, volume-key scroll) — the panel is
+    // minimal now, so Settings → Reader is their only home. The floating
+    // window reads these when it opens (FloatingService.createWindow).
+    var readerDim by remember { mutableStateOf(SaifPrefs.isReaderDimEnabled(context)) }
+    var idleDim by remember { mutableStateOf(SaifPrefs.isIdleDimEnabled(context)) }
+    var readerMirror by remember { mutableStateOf(SaifPrefs.isMirrorEnabled(context)) }
+    var readerFocus by remember { mutableStateOf(SaifPrefs.isFocusModeEnabled(context)) }
+    var volumeScroll by remember { mutableStateOf(SaifPrefs.isVolumeScrollEnabled(context)) }
     val scope = rememberCoroutineScope()
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain")
@@ -929,8 +958,8 @@ fun SettingsScreen(
                 color = SaifTokens.TextMuted
             )
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                // v4: System first — it is the default (the app always
-                // follows the device unless the user picks otherwise).
+                // 1.2.0: Dark is the default; System follows the phone
+                // (Device-follow). Same setting as the top-bar toggle.
                 for ((value, label) in listOf(
                     SaifPrefs.THEME_SYSTEM to "System default",
                     SaifPrefs.THEME_DARK to "Dark",
@@ -940,19 +969,11 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable {
-                                theme = value
-                                SaifPrefs.setTheme(context, value)
-                                onThemeChange(value)
-                            }
+                            .clickable { ThemeState.set(context, value) }
                     ) {
                         RadioButton(
                             selected = theme == value,
-                            onClick = {
-                                theme = value
-                                SaifPrefs.setTheme(context, value)
-                                onThemeChange(value)
-                            }
+                            onClick = { ThemeState.set(context, value) }
                         )
                         Text(label, fontSize = 15.sp, color = SaifTokens.Text)
                     }
@@ -1084,8 +1105,38 @@ fun SettingsScreen(
                     }
                 }
             }
+            // 1.2.0: reader defaults that left the floating panel — they
+            // stay available here as app-wide defaults (same values the
+            // floating window reads when it opens).
+            for ((label, checked, onChange) in listOf(
+                Triple("Dim background", readerDim) { v: Boolean ->
+                    readerDim = v; SaifPrefs.setReaderDimEnabled(context, v)
+                },
+                Triple("Fade when idle", idleDim) { v: Boolean ->
+                    idleDim = v; SaifPrefs.setIdleDimEnabled(context, v)
+                },
+                Triple("Mirror text", readerMirror) { v: Boolean ->
+                    readerMirror = v; SaifPrefs.setMirrorEnabled(context, v)
+                },
+                Triple("Focus mode", readerFocus) { v: Boolean ->
+                    readerFocus = v; SaifPrefs.setFocusModeEnabled(context, v)
+                },
+                Triple("Volume keys scroll", volumeScroll) { v: Boolean ->
+                    volumeScroll = v; SaifPrefs.setVolumeScrollEnabled(context, v)
+                }
+            )) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        label,
+                        fontSize = 15.sp,
+                        color = SaifTokens.Text,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(checked = checked, onCheckedChange = onChange)
+                }
+            }
             Text(
-                "Tip: in the floating reader, tap the text to show the controls — play, speed, text size. The gear in the window's top strip opens all reader settings — theme (Dark / White), accent colour, transparency, font, spacing, mirror, focus, volume-key scrolling. Touching the text pauses auto-scroll.",
+                "Tip: in the floating reader, tap the text to show the controls — play, speed, text size. The gear in the window's top strip opens the reader settings — text size, speed, transparency and the theme toggle (Dark / Light / Device-follow). Font, line spacing, mirror, focus, volume-key scrolling, dim and fade live here, under Reader. Touching the text pauses auto-scroll.",
                 fontSize = 12.sp,
                 color = SaifTokens.TextMuted
             )
@@ -1272,7 +1323,7 @@ fun SettingsScreen(
                 )
             }
             Text(
-                text = "SaifNote 1.1.0 • bd.info.saif.note",
+                text = "SaifNote 1.2.0 • bd.info.saif.note",
                 fontSize = 12.sp,
                 color = SaifTokens.TextMuted
             )
@@ -1305,7 +1356,10 @@ fun SplashScreen() {
     }
 }
 
-// About screen — copy from replica/about.md, restyled to the new system.
+// About screen — premium layout (1.2.0): logo + name + version chip +
+// tagline on top, features as small-icon rows (not a bullet list),
+// developer card, tidy app-info rows at the bottom. Every fact from
+// replica/about.md is kept — only the arrangement changed.
 // ---------------------------------------------------------------------------
 @Composable
 fun AboutScreen(onBack: () -> Unit) {
@@ -1313,83 +1367,222 @@ fun AboutScreen(onBack: () -> Unit) {
     Scaffold(
         topBar = { AppTopBar(title = "About SaifNote", onBack = onBack) }
     ) { padding ->
-        androidx.compose.foundation.lazy.LazyColumn(
+        LazyColumn(
             Modifier
                 .fillMaxSize()
                 .padding(padding)
                 .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            // Header: logo mark, name, version chip, one-line tagline.
             item {
-                androidx.compose.foundation.Image(
-                    painter = androidx.compose.ui.res.painterResource(bd.info.saif.note.R.drawable.logo_mark),
-                    contentDescription = "SaifNote logo",
-                    contentScale = androidx.compose.ui.layout.ContentScale.Fit,
-                    modifier = Modifier.size(96.dp).padding(10.dp)
-                )
-            }
-            item {
-                Text(
-                    "SaifNote is a floating reader: keep text over any app and scroll-read it — while recording, while working, without switching away.",
-                    fontSize = 15.sp,
-                    color = SaifTokens.Text
-                )
-            }
-            item {
-                Text(
-                    "Floating reader with auto-scroll • Saved texts with multi-select • Checklists • Reminders • Colours and icons • Adjustable transparency • Home-screen widget • Dark mode • Texts stay on your device, no account needed.",
-                    fontSize = 13.sp,
-                    color = SaifTokens.TextMuted
-                )
-            }
-            item {
-                Text(
-                    "SaifNote is free. No ads, no subscriptions, no account required.",
-                    fontSize = 13.sp,
-                    color = SaifTokens.Text
-                )
-            }
-            item {
-                Text("About the developer", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = SaifTokens.Text)
-            }
-            item {
-                Text(
-                    "Saif Al-Islam — Full-Stack Software Engineer & Digital Solutions Developer, Bangladesh. Focus: Web • Software • APIs • Automation. Communication: English • বাংলা.",
-                    fontSize = 13.sp,
-                    color = SaifTokens.TextMuted
-                )
-            }
-            item {
-                // v4: developer website — tapping opens saif.info.bd.
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
-                        .clickable { uriHandler.openUri("https://saif.info.bd") }
-                        .padding(vertical = 4.dp)
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                ) {
+                    Image(
+                        painter = painterResource(R.drawable.logo_mark),
+                        contentDescription = "SaifNote logo",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.size(96.dp).padding(10.dp)
+                    )
+                    Text(
+                        "SaifNote",
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SaifTokens.Text
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .border(1.dp, SaifTokens.Border, RoundedCornerShape(50))
+                            .background(SaifTokens.Surface, RoundedCornerShape(50))
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            "v1.2.0",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = SaifTokens.TextMuted
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Your floating reader — keep text over any app and read while you work.",
+                        fontSize = 14.sp,
+                        color = SaifTokens.TextMuted
+                    )
+                }
+            }
+            // Features: small-icon rows in one card — the 11 facts from
+            // about.md, reader-first wording, no long bullet list.
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(SaifTokens.Surface, RoundedCornerShape(16.dp))
+                        .border(1.dp, SaifTokens.Border, RoundedCornerShape(16.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    for ((icon, label) in listOf(
+                        Icons.Filled.PictureInPictureAlt to
+                            "Floating reader — text over any app",
+                        Icons.Filled.PlayArrow to
+                            "Auto-scroll teleprompter while you record",
+                        Icons.Filled.SelectAll to
+                            "Saved texts — long-press to copy, share or delete",
+                        Icons.Filled.Checklist to
+                            "Checklists to track your progress",
+                        Icons.Filled.AlarmAdd to
+                            "Reminders that appear on time",
+                        Icons.Filled.Palette to
+                            "Colours and icons to organise",
+                        Icons.Filled.Opacity to
+                            "Adjustable transparency",
+                        Icons.Filled.Fullscreen to
+                            "Full-screen editor for long texts",
+                        Icons.Filled.GridView to
+                            "Home-screen widget — see and create in a tap",
+                        Icons.Filled.Minimize to
+                            "Minimise notes to the edge as small icons",
+                        Icons.Filled.MoreVert to
+                            "Floating menu to reach notes from anywhere",
+                        Icons.Filled.VisibilityOff to
+                            "Hide notes while you watch or play",
+                        Icons.Filled.Lock to
+                            "Texts stay on your device — no account, no ads",
+                        Icons.Filled.DarkMode to
+                            "Dark, Light and Device-follow themes"
+                    )) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                icon,
+                                contentDescription = null,
+                                tint = SaifTokens.Accent,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Text(label, fontSize = 14.sp, color = SaifTokens.Text)
+                        }
+                    }
+                }
+            }
+            // Developer card.
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(SaifTokens.Surface, RoundedCornerShape(16.dp))
+                        .border(1.dp, SaifTokens.Border, RoundedCornerShape(16.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        "saif.info.bd",
-                        fontSize = 15.sp,
-                        color = SaifTokens.Accent,
-                        textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline
+                        "Saif Al-Islam",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SaifTokens.Text
                     )
-                    Spacer(Modifier.width(6.dp))
-                    Icon(
-                        Icons.Filled.OpenInNew,
-                        contentDescription = "Open saif.info.bd",
-                        tint = SaifTokens.Accent,
-                        modifier = Modifier.size(18.dp)
+                    Text(
+                        "Full-Stack Software Engineer & Digital Solutions Developer — Bangladesh",
+                        fontSize = 13.sp,
+                        color = SaifTokens.TextMuted
                     )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for (chip in listOf("Web", "Software", "APIs", "Automation")) {
+                            Box(
+                                modifier = Modifier
+                                    .border(1.dp, SaifTokens.Border, RoundedCornerShape(50))
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text(chip, fontSize = 12.sp, color = SaifTokens.Text)
+                            }
+                        }
+                    }
+                    Text(
+                        "English • বাংলা",
+                        fontSize = 13.sp,
+                        color = SaifTokens.TextMuted
+                    )
+                    Text(
+                        "\"I engineer digital solutions — from idea to production: websites, " +
+                            "applications, software, APIs and automation built around real needs.\"",
+                        fontSize = 13.sp,
+                        fontStyle = FontStyle.Italic,
+                        color = SaifTokens.Text
+                    )
+                    Text(
+                        "Builds: websites and web apps, custom software, e-commerce " +
+                            "platforms, APIs and integrations, automation tools, and Android apps.",
+                        fontSize = 13.sp,
+                        color = SaifTokens.TextMuted
+                    )
+                    Text(
+                        "How he works: Discover → Architect → Design → Develop → Test → Launch.",
+                        fontSize = 13.sp,
+                        color = SaifTokens.TextMuted
+                    )
+                    // Website link — tapping opens saif.info.bd in the browser.
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clickable { uriHandler.openUri("https://saif.info.bd") }
+                            .padding(vertical = 4.dp)
+                    ) {
+                        Text(
+                            "saif.info.bd",
+                            fontSize = 15.sp,
+                            color = SaifTokens.Accent,
+                            textDecoration = TextDecoration.Underline
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Icon(
+                            Icons.Filled.OpenInNew,
+                            contentDescription = "Open saif.info.bd",
+                            tint = SaifTokens.Accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+            // App info rows.
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(SaifTokens.Surface, RoundedCornerShape(16.dp))
+                        .border(1.dp, SaifTokens.Border, RoundedCornerShape(16.dp))
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                ) {
+                    for ((label, value) in listOf(
+                        "Version" to "1.2.0",
+                        "Developer" to "saif.info.bd",
+                        "Application ID" to "bd.info.saif.note",
+                        "Platform" to "Android 8.0+"
+                    )) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(label, fontSize = 13.sp, color = SaifTokens.TextMuted)
+                            Text(value, fontSize = 13.sp, color = SaifTokens.Text)
+                        }
+                    }
                 }
             }
             item {
                 Text(
-                    "SaifNote 1.1.0 • bd.info.saif.note • Android 8.0+",
+                    "SaifNote is free and open-source. No ads, no subscriptions, " +
+                        "no account. Notes stay on your device.",
                     fontSize = 12.sp,
                     color = SaifTokens.TextMuted
                 )
-                Spacer(Modifier.height(48.dp))
+                Spacer(Modifier.height(32.dp))
             }
         }
     }

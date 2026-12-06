@@ -17,11 +17,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -40,6 +40,7 @@ import androidx.navigation.navArgument
 import bd.info.saif.note.design.SaifNoteTheme
 import bd.info.saif.note.overlay.FloatingService
 import bd.info.saif.note.ui.NotesViewModel
+import bd.info.saif.note.ui.ThemeState
 import bd.info.saif.note.ui.screens.AboutScreen
 import bd.info.saif.note.ui.screens.NoteEditorScreen
 import bd.info.saif.note.ui.screens.NotesListScreen
@@ -106,13 +107,18 @@ class MainActivity : ComponentActivity() {
         // BUG-007 safety net: fire reminders missed for any reason while
         // the app was not running (not just across a reboot).
         viewModel.fireDueReminders()
+        // Shared theme (1.2.0): load the ONE saved theme value (default
+        // Dark) into ThemeState before the first composition.
+        ThemeState.init(this)
         setContent {
-            val context = LocalContext.current
-            // v4: the default theme is SYSTEM — the app always follows the
-            // device. The theme state lives here so Settings can change it
-            // and the whole app (Compose + classic floating views via
-            // SaifTokens) follows.
-            var theme by remember { mutableStateOf(SaifPrefs.getTheme(context)) }
+            // Shared theme (1.2.0): ONE setting for the whole app, held by
+            // ThemeState — the top-bar toggle, Settings → Appearance and
+            // the floating panel all write the same value, and the whole
+            // app (Compose + classic floating views via SaifTokens)
+            // follows. Device-follow resolves live from the system theme
+            // at composition time, so a system change takes effect
+            // without restarting the app.
+            val theme by ThemeState.theme.collectAsState()
             val dark = when (theme) {
                 SaifPrefs.THEME_LIGHT -> false
                 SaifPrefs.THEME_SYSTEM -> isSystemInDarkTheme()
@@ -126,8 +132,7 @@ class MainActivity : ComponentActivity() {
                 var showSplash by remember { mutableStateOf(true) }
                 LaunchedEffect(Unit) { delay(600); showSplash = false }
                 if (showSplash) SplashScreen() else SaifNav(
-                    nav, viewModel, ::floatNote,
-                    onThemeChange = { theme = it }
+                    nav, viewModel, ::floatNote
                 )
                 // v5: share-to-SaifNote — a text shared from another app
                 // was saved; offer to float it right away.
@@ -249,8 +254,7 @@ class MainActivity : ComponentActivity() {
 private fun SaifNav(
     nav: NavHostController,
     vm: NotesViewModel,
-    onFloat: (bd.info.saif.note.data.NoteEntity) -> Unit,
-    onThemeChange: (String) -> Unit = {}
+    onFloat: (bd.info.saif.note.data.NoteEntity) -> Unit
 ) {
     NavHost(navController = nav, startDestination = "list") {
         composable("list") {
@@ -293,8 +297,7 @@ private fun SaifNav(
             SettingsScreen(
                 vm = vm,
                 onOpenAbout = { nav.navigate("about") },
-                onBack = { nav.popBackStack() },
-                onThemeChange = onThemeChange
+                onBack = { nav.popBackStack() }
             )
         }
         composable("about") {

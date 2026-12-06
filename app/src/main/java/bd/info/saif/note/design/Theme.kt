@@ -14,14 +14,16 @@ import androidx.compose.ui.graphics.Color
  * Cyan is a gradient highlight only, never body text.
  * Font: Android system sans (Roboto). Icons: Material Symbols (Apache 2.0).
  *
- * Dark-first rebuild (2026-12-04); v4 (2026-12-05): the DEFAULT theme is
- * SYSTEM — the app always follows the device's dark/light mode. The token
- * fields are vars switched by [SaifTokens.applyTheme] — MainActivity calls
- * it whenever the theme changes (and FloatingService calls it when it builds
- * a window), so classic views and Compose read the same palette. Both
- * palettes are fully professional (contrast re-verified in both — see
- * replica/design/contrast-report.txt); the user can still pick Dark or
- * Light in Settings → Appearance.
+ * Dark-first rebuild (2026-12-04); 1.2.0 (2026-12-06): the DEFAULT theme
+ * is DARK — one shared setting (Dark / Light / Device-follow) for the
+ * whole app, held by ThemeState. The token fields are vars switched by
+ * [SaifTokens.applyTheme] — MainActivity calls it whenever the theme
+ * changes, so Compose reads the palette. The floating window does NOT
+ * use SaifTokens — it has its own Dark/Light palettes in
+ * FloatingService.floatColors(), resolved from the same shared setting.
+ * Both palettes are fully professional (contrast re-verified in both —
+ * see replica/design/contrast-report.txt); the user can still pick Dark,
+ * Light or System in Settings → Appearance.
  */
 object SaifTokens {
     /** Deep neutral dark — never pure black; easy on the eyes while reading. */
@@ -80,8 +82,9 @@ object SaifTokens {
     /** Icon names stored in Room — the app's own Material Symbols set. */
     val NoteIcons = listOf("note", "star", "cart", "work", "alarm", "heart", "idea", "book")
 
-    /** Switch the whole palette. Called by MainActivity on theme change and
-     *  by FloatingService before building a window. */
+    /** Switch the whole palette. Called by MainActivity on theme change
+     *  (it observes ThemeState). The floating window does NOT call this —
+     *  it uses its own palettes in FloatingService.floatColors(). */
     fun applyTheme(dark: Boolean) {
         if (dark) {
             Bg = Color(0xFF101216)

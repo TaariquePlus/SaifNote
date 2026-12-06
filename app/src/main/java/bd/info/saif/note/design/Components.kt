@@ -24,10 +24,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Book
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Note
 import androidx.compose.material.icons.filled.ShoppingCart
@@ -46,11 +49,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -64,6 +70,8 @@ import androidx.compose.ui.unit.sp
 import bd.info.saif.note.R
 import bd.info.saif.note.data.ChecklistItemEntity
 import bd.info.saif.note.data.NoteEntity
+import bd.info.saif.note.data.SaifPrefs
+import bd.info.saif.note.ui.ThemeState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -103,6 +111,32 @@ fun readingTimeMinutes(text: String): Int {
 fun NoteEntity.readingTimeLabel(): String = "~${readingTimeMinutes(bodyText)} min read"
 
 /**
+ * Shared theme toggle (1.2.0) — ONE setting for the whole app (Dark /
+ * Light / Device-follow). One small 24dp icon tap cycles it; the icon
+ * shows the mode: moon / sun / device. Lives in AppTopBar, so it appears
+ * on every main-app screen, and the floating panel has the same toggle
+ * over the same SaifPrefs value. Changing it re-themes the app and any
+ * open floating windows (ThemeState handles both).
+ */
+@Composable
+fun ThemeToggleButton() {
+    val theme by ThemeState.theme.collectAsState()
+    val context = LocalContext.current
+    val (icon, description) = when (theme) {
+        SaifPrefs.THEME_LIGHT -> Icons.Filled.LightMode to
+            "Theme: Light — tap for Device-follow"
+        SaifPrefs.THEME_SYSTEM -> Icons.Filled.Devices to
+            "Theme: Device-follow — tap for Dark"
+        else -> Icons.Filled.DarkMode to "Theme: Dark — tap for Light"
+    }
+    SmallIconButton(
+        icon = icon,
+        description = description,
+        onClick = { ThemeState.next(context) }
+    )
+}
+
+/**
  * The one top bar, used on every screen — same order, same sizes, same
  * spacing: back (←) far left when present, title, actions (24dp icons)
  * far right. No screen invents its own header.
@@ -112,6 +146,11 @@ fun NoteEntity.readingTimeLabel(): String = "~${readingTimeMinutes(bodyText)} mi
 fun AppTopBar(
     title: String,
     onBack: (() -> Unit)? = null,
+    // 1.2.0: the shared theme toggle rides in every top bar by default.
+    // Selection mode passes false — it already has 4 action icons, and a
+    // 5th would push Delete off the bar on a narrow phone. The toggle
+    // still shows on the library screen itself (normal mode).
+    showThemeToggle: Boolean = true,
     actions: @Composable RowScope.() -> Unit = {}
 ) {
     TopAppBar(
@@ -137,7 +176,12 @@ fun AppTopBar(
                 }
             }
         },
-        actions = actions,
+        actions = {
+            // Shared theme toggle (1.2.0) — on every screen, first in the
+            // actions row, before the screen's own icons.
+            if (showThemeToggle) ThemeToggleButton()
+            actions()
+        },
         colors = TopAppBarDefaults.topAppBarColors(containerColor = SaifTokens.Bg)
     )
 }

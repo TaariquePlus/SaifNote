@@ -4,8 +4,10 @@ import android.content.Context
 
 /**
  * SaifPrefs — the app's small settings, one SharedPreferences file.
- * Theme: "system" (DEFAULT since v4 — the app always follows the device) /
- * "dark" / "light". Reader defaults (app-wide, per the reader-first
+ * Theme: ONE shared setting for the whole app — "dark" (DEFAULT since
+ * 1.2.0) / "light" / "system" (Device-follow). The main app and the
+ * floating window read the same value; there is no separate floating
+ * theme anymore. Reader defaults (app-wide, per the reader-first
  * rebuild — no per-note fields, so no Room migration): reader font size in
  * sp and auto-scroll speed 0 slow / 1 medium / 2 fast. The floating menu
  * bubble pref lives here too (key "menu_bubble"). v4 adds: library sort
@@ -24,10 +26,9 @@ object SaifPrefs {
     private const val KEY_SCROLL_PREFIX = "scroll_"
     private const val KEY_HIDDEN_ALL = "hidden_all"
     private const val KEY_NOTIFICATION_ASKED = "notification_asked"
-    // v5: floating-note themes (Dark / White ONLY — the main app keeps its
-    // own System/Dark/Light setting), reader font + line spacing, mirror,
-    // focus mode, volume-key scrolling.
-    private const val KEY_FLOATING_THEME = "floating_theme"
+    // v5: reader font + line spacing, mirror, focus mode, volume-key
+    // scrolling. (The v5 floating-only Dark/White theme is gone since
+    // 1.2.0 — the floating window reads the ONE shared theme setting.)
     private const val KEY_READER_FONT = "reader_font"
     private const val KEY_LINE_SPACING = "reader_line_spacing"
     private const val KEY_READER_MIRROR = "reader_mirror"
@@ -51,11 +52,6 @@ object SaifPrefs {
     val READER_SPEED_PX = intArrayOf(1, 2, 4)
     val READER_SPEED_LABELS = arrayOf("0.5×", "1×", "2×")
 
-    /** v5: the floating note has ONLY two ideal themes — Dark (default)
-     *  and White. The main app's System/Dark/Light setting is separate. */
-    const val FLOATING_THEME_DARK = "dark"
-    const val FLOATING_THEME_WHITE = "white"
-
     /** v5: reader fonts — system sans (default), serif, monospace. */
     const val READER_FONT_DEFAULT = 0
     const val READER_FONT_SERIF = 1
@@ -69,9 +65,11 @@ object SaifPrefs {
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    /** v4: the default is SYSTEM — the theme always follows the device. */
+    /** 1.2.0: the default is DARK — the shared theme for the whole app
+     *  (main app + floating window). System/Device-follow is still
+     *  available in Settings → Appearance and via the theme toggle. */
     fun getTheme(context: Context): String =
-        prefs(context).getString(KEY_THEME, THEME_SYSTEM) ?: THEME_SYSTEM
+        prefs(context).getString(KEY_THEME, THEME_DARK) ?: THEME_DARK
 
     fun setTheme(context: Context, theme: String) {
         prefs(context).edit().putString(KEY_THEME, theme).apply()
@@ -103,17 +101,6 @@ object SaifPrefs {
 
     fun setReaderSpeed(context: Context, speed: Int) {
         prefs(context).edit().putInt(KEY_READER_SPEED, speed.coerceIn(0, 2)).apply()
-    }
-
-    /** v5: floating-note theme — Dark (default) or White, nothing else. */
-    fun getFloatingTheme(context: Context): String =
-        prefs(context).getString(KEY_FLOATING_THEME, FLOATING_THEME_DARK)
-            ?: FLOATING_THEME_DARK
-
-    fun setFloatingTheme(context: Context, theme: String) {
-        val value = if (theme == FLOATING_THEME_WHITE) FLOATING_THEME_WHITE
-        else FLOATING_THEME_DARK
-        prefs(context).edit().putString(KEY_FLOATING_THEME, value).apply()
     }
 
     /** v5: reader font family (0 Sans / 1 Serif / 2 Mono). */
