@@ -13,9 +13,9 @@ android {
         applicationId = "bd.info.saif.note"
         minSdk = 26
         targetSdk = 35
-        // v5 (2026-12-06): advanced features + floating Dark/White themes.
-        versionCode = 2
-        versionName = "1.1.0"
+        // v5.1 (2026-12-06): floating settings panel fix (BUG-020/021).
+        versionCode = 3
+        versionName = "1.1.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Only English strings ship (no values-xx resource folders exist),
         // so drop other locales' library resources.

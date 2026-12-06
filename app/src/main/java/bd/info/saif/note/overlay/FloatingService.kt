@@ -253,6 +253,14 @@ class FloatingService : Service() {
         var noteTransparency: Float = 1.0f,
         var settingsPanel: View? = null,
         var panelOpen: Boolean = false,
+        // Panel fix (2026-12-06): the window grows when the panel opens
+        // and shrinks back when it closes; these remember the sizes.
+        var heightBeforePanel: Int = -1,
+        var panelGrownHeight: Int = -1,
+        var panelInner: View? = null,
+        // Panel fix (BUG-021): always-visible accent strip + live preview.
+        var accentStrip: View? = null,
+        var previewText: TextView? = null,
         var panelSwatches: MutableList<Pair<View, String>> = mutableListOf(),
         var panelSpeedLabels: MutableList<Pair<TextView, Int>> = mutableListOf(),
         var panelSizeLabel: TextView? = null,
@@ -515,10 +523,11 @@ class FloatingService : Service() {
      *  transparency / accent colour). Uses the window's live values. */
     private fun refreshBackground(window: FloatingWindow) {
         window.root.background = floatBackground(window.noteTransparency)
-        // The note colour is the accent now: progress bar follows it.
-        window.progressFill?.setBackgroundColor(
-            SaifTokens.noteAccent(window.noteColor).toArgb()
-        )
+        // The note colour is the accent now: progress bar follows it, and
+        // so does the always-visible accent strip (BUG-021).
+        val accent = SaifTokens.noteAccent(window.noteColor).toArgb()
+        window.progressFill?.setBackgroundColor(accent)
+        window.accentStrip?.setBackgroundColor(accent)
     }
 
     private fun baseParams(widthPx: Int, heightPx: Int): WindowManager.LayoutParams =
@@ -598,6 +607,20 @@ class FloatingService : Service() {
         // Reader defaults up front — the gear panel (built below) shows them.
         window.fontSp = SaifPrefs.getReaderFontSp(this)
         window.speed = SaifPrefs.getReaderSpeed(this)
+
+        // Panel fix (BUG-021): a thin ALWAYS-VISIBLE accent line at the
+        // very top of the window, in the note colour. The accent used to
+        // paint only the progress-bar fill, which is 0px wide on an empty
+        // or short note — tapping a colour swatch changed nothing the
+        // user could see. The strip proves the colour instantly.
+        val accentStrip = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(3)
+            )
+            setBackgroundColor(SaifTokens.noteAccent(note.color).toArgb())
+        }
+        window.accentStrip = accentStrip
+        content.addView(accentStrip)
 
         // v4: thin reading-progress bar at the very top (text notes only).
         // v5: the fill is the NOTE colour accent (the theme owns the rest).
@@ -708,6 +731,10 @@ class FloatingService : Service() {
                     params.height = (gripStartH + (event.rawY - gripDownY).toInt())
                         .coerceIn(dp(MIN_HEIGHT_DP), maxH)
                     windowManager.updateViewLayout(root, params)
+                    // Panel fix: keep the open panel fitted to the new
+                    // height while resizing (closing it then keeps the
+                    // size the user chose — see closePanel()).
+                    if (window.panelOpen) fitPanelToWindow(window)
                     true
                 }
                 MotionEvent.ACTION_UP -> {
@@ -1282,11 +1309,113 @@ class FloatingService : Service() {
     // it adds no persistent chrome — the strip stays ⚙ / — / × only.
 
     private fun toggleSettingsPanel(window: FloatingWindow) {
-        window.panelOpen = !window.panelOpen
-        window.settingsPanel?.visibility =
-            if (window.panelOpen) View.VISIBLE else View.GONE
-        if (window.panelOpen) hideStrip(window)
+        if (window.panelOpen) closePanel(window) else openPanel(window)
+    }
+
+    /**
+     * Panel fix (2026-12-06, BUG-020): the old toggle only flipped the
+     * panel's visibility inside a fixed-height window, so the panel's
+     * lower sections (text size, speed, font, spacing, dim, mirror,
+     * focus, volume keys) were cut off below the fold with no scrollbar
+     * and no way to reach them. Opening the panel now GROWS the window
+     * (up to 80% of the screen height) so the panel fits and ~120dp of
+     * the reader text stays visible below it — settings apply live
+     * against the actual text. If the panel still does not fit, the
+     * panel ScrollView scrolls internally (scrollbar ON) and the Done
+     * row sits outside the scroll area, always reachable. Closing the
+     * panel restores the window's previous height.
+     */
+    /** Fixed chrome above/below the panel + reader: accent strip (3dp)
+     *  + progress bar (3dp) + header strip (32dp) + content padding. */
+    private fun windowChromePx(): Int = dp(3) + dp(3) + dp(32) + dp(16)
+
+    private fun openPanel(window: FloatingWindow, restoreHeight: Int = -1) {
+        val panel = window.settingsPanel ?: return
+        val metrics = resources.displayMetrics
+        val maxH = (metrics.heightPixels * 0.8f).toInt()
+        val chromePx = windowChromePx()
+        val readerVisiblePx = dp(120)
+        window.heightBeforePanel =
+            if (restoreHeight > 0) restoreHeight else window.params.height
+        // Full height of the panel content, measured off-layout: the
+        // inner column (reliable) plus the Done row + divider.
+        val inner = window.panelInner
+        val innerH = if (inner == null) 0 else {
+            inner.measure(
+                View.MeasureSpec.makeMeasureSpec(
+                    (window.params.width - dp(16)).coerceAtLeast(dp(200)),
+                    View.MeasureSpec.AT_MOST
+                ),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            )
+            inner.measuredHeight + dp(49)
+        }
+        panel.measure(
+            View.MeasureSpec.makeMeasureSpec(window.params.width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val panelFullH = maxOf(innerH, panel.measuredHeight)
+        val neededH = chromePx + panelFullH + readerVisiblePx
+        val newH = neededH.coerceIn(window.params.height, maxH)
+        // The panel gets the space between the chrome and the visible
+        // reader text; anything beyond that scrolls inside it.
+        val panelH = (newH - chromePx - readerVisiblePx).coerceAtLeast(dp(120))
+        panel.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, panelH
+        )
+        window.panelGrownHeight = newH
+        window.panelOpen = true
+        panel.visibility = View.VISIBLE
+        if (newH != window.params.height) {
+            window.params.height = newH
+            val (cx, cy) = clampPosition(
+                window.params.x, window.params.y, window.params.width, newH
+            )
+            window.params.x = cx
+            window.params.y = cy
+            windowManager.updateViewLayout(window.root, window.params)
+        } else {
+            panel.requestLayout()
+        }
+        // The preview must match the live prefs whenever the panel opens.
+        refreshPreview(window)
+        hideStrip(window)
         wakeWindow(window)
+    }
+
+    private fun closePanel(window: FloatingWindow) {
+        val panel = window.settingsPanel ?: return
+        window.panelOpen = false
+        panel.visibility = View.GONE
+        // Restore the pre-panel height — unless the user resized the
+        // window while the panel was open (then keep the size they chose).
+        val restoreH = window.heightBeforePanel
+        if (restoreH > 0 && window.params.height == window.panelGrownHeight) {
+            window.params.height = restoreH
+            val (cx, cy) = clampPosition(
+                window.params.x, window.params.y, window.params.width, restoreH
+            )
+            window.params.x = cx
+            window.params.y = cy
+            windowManager.updateViewLayout(window.root, window.params)
+        }
+        window.heightBeforePanel = -1
+        window.panelGrownHeight = -1
+        wakeWindow(window)
+    }
+
+    /** Re-fit the panel inside the current window height (used while the
+     *  user drags the resize grip with the panel open). */
+    private fun fitPanelToWindow(window: FloatingWindow) {
+        val panel = window.settingsPanel ?: return
+        val chromePx = windowChromePx()
+        val readerVisiblePx = dp(120)
+        val panelH = (window.params.height - chromePx - readerVisiblePx)
+            .coerceAtLeast(dp(120))
+        panel.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, panelH
+        )
+        panel.requestLayout()
     }
 
     private fun buildSettingsPanel(window: FloatingWindow, note: NoteEntity): View {
@@ -1297,6 +1426,33 @@ class FloatingService : Service() {
         }
         inner.addView(panelLabel("Reader settings"))
 
+        // Panel fix (BUG-021): LIVE PREVIEW — proves size, font, line
+        // spacing, mirror and theme work even on an empty note, where the
+        // reader text itself shows nothing to act on. The box has a
+        // border only (no fill), so the transparency fade shows through
+        // it too. refreshPreview() re-applies the live style.
+        val preview = TextView(this).apply {
+            text = "Aa  •  The quick brown fox jumps over the lazy dog"
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val previewBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(AndroidColor.TRANSPARENT)
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), floatColors().border)
+            }
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+        }
+        previewBox.addView(preview)
+        window.previewText = preview
+        inner.addView(previewBox)
+        refreshPreview(window)
+
         // Colour swatches — v5: the note colour is the ACCENT now (progress
         // bar, dock pill, card strip); the window itself is the Dark/White
         // floating theme below.
@@ -1304,7 +1460,7 @@ class FloatingService : Service() {
         val swatchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(4), 0, dp(4))
+            setPadding(0, dp(2), 0, dp(2))
         }
         window.panelSwatches.clear()
         for (color in SaifTokens.NoteColors) {
@@ -1446,6 +1602,7 @@ class FloatingService : Service() {
                         SaifPrefs.setReaderFont(this@FloatingService, i)
                         applyReaderStyle(window)
                         refreshPanelFonts(window)
+                        refreshPreview(window)
                         wakeWindow(window)
                     }
                 }
@@ -1477,6 +1634,7 @@ class FloatingService : Service() {
                         SaifPrefs.setLineSpacing(this@FloatingService, i)
                         applyReaderStyle(window)
                         refreshPanelSpacing(window)
+                        refreshPreview(window)
                         wakeWindow(window)
                     }
                 }
@@ -1512,6 +1670,7 @@ class FloatingService : Service() {
                 window.mirrored = enabled
                 SaifPrefs.setMirrorEnabled(this, enabled)
                 applyReaderStyle(window)
+                refreshPreview(window)
                 wakeWindow(window)
             })
             // v5: focus mode — dims everything except the current
@@ -1537,13 +1696,54 @@ class FloatingService : Service() {
             )
         }
 
-        // The panel scrolls internally if the window is too short for it.
-        return ScrollView(this).apply {
+        window.panelInner = inner
+        // Panel fix (2026-12-06, BUG-020): the panel is a wrapper — the
+        // ScrollView (scrollbar ON, so scrolling is discoverable) takes
+        // the space above a Done row that sits OUTSIDE the scroll area,
+        // so Done is always visible and the panel can never trap the
+        // user. openPanel() gives the wrapper a bounded height; anything
+        // beyond it scrolls inside the ScrollView.
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            isVerticalScrollBarEnabled = true
+            addView(inner)
+        }
+        val divider = View(this).apply {
+            setBackgroundColor(floatColors().border)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)
+            )
+        }
+        val doneRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             )
-            isVerticalScrollBarEnabled = false
-            addView(inner)
+        }
+        val done = TextView(this).apply {
+            text = "✓  Done"
+            textSize = 16f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(floatColors().accent)
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            minHeight = dp(48)
+            minimumHeight = dp(48)
+            contentDescription = "Close settings"
+            setOnClickListener { toggleSettingsPanel(window) }
+        }
+        doneRow.addView(done)
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            addView(scroll)
+            addView(divider)
+            addView(doneRow)
             visibility = View.GONE
         }
     }
@@ -1553,7 +1753,7 @@ class FloatingService : Service() {
             this.text = text
             textSize = 12f
             setTextColor(floatColors().muted)
-            setPadding(dp(4), dp(6), dp(4), dp(2))
+            setPadding(dp(4), dp(4), dp(4), dp(1))
         }
 
     private fun panelTextButton(text: String, description: String, onClick: () -> Unit): TextView =
@@ -1687,6 +1887,11 @@ class FloatingService : Service() {
         saveScrollFraction(window)
         stopAutoScroll(window)
         val oldParams = window.params
+        // Panel fix: a theme change is tapped INSIDE the panel — keep the
+        // panel open on the rebuilt window instead of dropping the user
+        // out of it, and keep the pre-panel height for the close-restore.
+        val wasPanelOpen = window.panelOpen
+        val restoreH = window.heightBeforePanel
         try {
             windowManager.removeView(window.root)
         } catch (_: IllegalArgumentException) {
@@ -1701,7 +1906,27 @@ class FloatingService : Service() {
             fresh.params.height = oldParams.height
             windows[noteId] = fresh
             windowManager.addView(fresh.root, fresh.params)
+            if (wasPanelOpen) openPanel(fresh, restoreH)
         }
+    }
+
+    /** Panel fix (BUG-021): the live preview mirrors the reader's style
+     *  (size, font, spacing, mirror, theme) so every panel control has
+     *  a visible effect even on an empty note. */
+    private fun refreshPreview(window: FloatingWindow) {
+        val preview = window.previewText ?: return
+        val colors = floatColors()
+        preview.setTextColor(colors.text)
+        preview.textSize = window.fontSp
+        preview.typeface = when (SaifPrefs.getReaderFont(this)) {
+            SaifPrefs.READER_FONT_SERIF -> Typeface.SERIF
+            SaifPrefs.READER_FONT_MONO -> Typeface.MONOSPACE
+            else -> Typeface.DEFAULT
+        }
+        preview.setLineSpacing(
+            0f, SaifPrefs.LINE_SPACING_VALUES[SaifPrefs.getLineSpacing(this)]
+        )
+        preview.scaleX = if (window.mirrored) -1f else 1f
     }
 
     private fun adjustPanelFont(window: FloatingWindow, delta: Float) {
@@ -1710,6 +1935,7 @@ class FloatingService : Service() {
         SaifPrefs.setReaderFontSp(this, window.fontSp)
         window.readerText?.textSize = window.fontSp
         window.panelSizeLabel?.text = "${window.fontSp.toInt()}sp"
+        refreshPreview(window)
         wakeWindow(window)
     }
 
